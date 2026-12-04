@@ -21,6 +21,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import contextlib
 import threading
+import uuid
 import http.client
 import urllib.error
 import urllib.parse
@@ -31,6 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 
 import goods_csv
+import kasa_cloud
 import kasa_update
 from checkbox_app import (APP_VERSION, GITHUB_REPO, vat_first, AUTH_MODES, DATA_DIR, LOG_PATH, log, setup_logging, net, CONFIG_PATH, DEFAULT_CLIENT_NAME, DEFAULT_CLIENT_VERSION,
                           ROUNDING_MODES, CheckboxAPI,
@@ -192,6 +194,7 @@ class App:
         self.auth_ok = auth_ok
         self.auth_error = auth_error
         self.api_factory = api_factory
+        self.cloud = kasa_cloud.CloudSync(db, APP_LOCK, lambda: self.api.cfg)
         self.cashier = None
         self.connecting = False     # True, поки при старті йде вхід і синхронізація
         self._shift = {"at": 0.0, "data": None}   # кеш стану зміни (див. shift_state)
@@ -275,7 +278,52 @@ class App:
             "terminal": self.terminal_settings(),
             "log_path": str(LOG_PATH),
             "version": APP_VERSION,
+            "cloud": {"url": cfg.get("cloud_url") or "", "key": cfg.get("cloud_key") or "",
+                      "email": cfg.get("cloud_email") or "", "has_password": bool(cfg.get("cloud_password"))},
         }
+
+    # ---- хмарна база (Supabase) ----
+    def cloud_save(self, body):
+        """Зберегти підключення й перевірити його (kasa_whoami). Порожня адреса — вимкнути хмару."""
+        url = str(body.get("url") or "").strip().rstrip("/")
+        if url and not re.match(r"^https://[\w.-]+(:\d+)?$", url) and not url.startswith("http://127.0.0.1"):
+            raise UserError("Адреса проєкту — як у Supabase: https://<проєкт>.supabase.co")
+        with APP_LOCK:
+            cfg = dict(self.api.cfg)
+            cfg["cloud_url"] = url or None
+            cfg["cloud_key"] = str(body.get("key") or "").strip() or None
+            cfg["cloud_email"] = str(body.get("email") or "").strip() or None
+            if body.get("password"):
+                cfg["cloud_password"] = str(body["password"])
+            if not url:
+                cfg["cloud_password"] = None
+            save_config(cfg)
+            self.api.cfg.update({k: cfg[k] for k in ("cloud_url", "cloud_key", "cloud_email", "cloud_password")})
+            if not url:
+                self.db.set_meta("cloud_enabled", "0")
+                log.info("Хмарну базу вимкнено")
+                return self.cloud.status()
+        try:
+            who = self.cloud.test()
+        except kasa_cloud.CloudError as e:
+            raise UserError(str(e))
+        log.info("Хмарна база підключена: %s, роль %s, точка %s", cfg["cloud_email"], who.get("role"),
+                 (who.get("warehouse") or {}).get("name") or "—")
+        return self.cloud.status()
+
+    def cloud_status(self):
+        st = self.cloud.status()
+        if st["configured"] and not st.get("whoami") and self.db.meta("cloud_enabled") == "1":
+            try:
+                st["whoami"] = self.cloud.state["whoami"] = self.cloud.client.rpc("kasa_whoami")
+                st["ok"] = self.cloud.state["ok"] = True
+            except kasa_cloud.CloudError as e:
+                st["error"] = str(e)
+        return st
+
+    def cloud_push(self):
+        self.cloud.wake()
+        return {"ok": True}
 
     # ---- платіжний термінал ----
     def terminal_settings(self):
@@ -459,6 +507,12 @@ class App:
             self.db.move_extra(existing["code"], good["code"])
         # лише локально: у Checkbox піде під час синхронізації (кнопка, відкриття/закриття зміни)
         self.db.put_pending(good, existing)
+        if stock is not None and good["code"] and self.db.cloud_on():   # фактичний залишок — інвентаризацією в хмару
+            did = self.db.cloud_doc_id("card", good["code"], uuid.uuid4())
+            self.db.cloud_enqueue("doc", did, {
+                "id": did, "kind": "INVENTORY", "party": "Правка залишку в картці товару", "device": self.db.device_id(),
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "lines": [{"code": good["code"], "name": good["name"], "qty": stock, "is_weight": bool(good.get("is_weight"))}]})
         if existing is not None and stock is None and prev_stock is not None:
             with self.db.con:                        # правку залишку знято — показуємо залишок Checkbox
                 self.db.con.execute("UPDATE goods SET count=? WHERE TRIM(code)=?", (cb_count, good["code"]))
@@ -1900,6 +1954,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_ID})
         if u.path == "/api/config":         # лише читає прапорці — без черги, щоб показати «Підключаюся…»
             return self._run(APP.config, locked=False)
+        if u.path == "/api/cloud/status":
+            return self._run(APP.cloud_status, locked=False)
         if u.path == "/api/sales/fetch/status":   # прогрес фонового завантаження — без черги
             return self._run(APP.fetch_status, locked=False)
         if u.path == "/api/update/check":   # звернення до GitHub — без черги, щоб не гальмувати касу
@@ -2014,6 +2070,10 @@ class Handler(BaseHTTPRequestHandler):
             self._run(APP.discard_good, body)
         elif path == "/api/terminal/save":
             self._run(APP.terminal_save, body)
+        elif path == "/api/cloud/save":
+            self._run(APP.cloud_save, body, locked=False)
+        elif path == "/api/cloud/push":
+            self._run(APP.cloud_push, locked=False)
         elif path == "/api/update/install":
             self._run(update_install, (body or {}).get("target") or "stable")
         elif path == "/api/quit":
@@ -2776,6 +2836,22 @@ PAGE = r"""<!DOCTYPE html>
   <div class="termrow" style="margin-top:0">
     <span>💳 Платіжний термінал: <b id="termSummary">не налаштовано</b></span>
     <button class="btn sec small" id="termCfgOpen">Налаштувати</button>
+  </div>
+  <h4 class="sect">☁ Хмарна база (Supabase)</h4>
+  <p class="muted" style="font-size:12px;margin:0 0 8px">Необов'язково. Каса надсилає в хмарну базу довідник, залишки точки,
+    продажі, повернення, поставки й списання; без інтернету — накопичує в черзі. Як налаштувати — README, розділ «Хмарна база».</p>
+  <div class="form" style="margin-top:0">
+    <label>Адреса проєкту<input type="text" id="cloudUrl" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
+    <label>Ключ (anon / publishable)<input type="text" id="cloudKey" placeholder="eyJ… або sb_publishable_…" autocomplete="off" spellcheck="false"></label>
+    <label>Email користувача каси<input type="text" id="cloudEmail" autocomplete="off" spellcheck="false"></label>
+    <label>Пароль<input type="password" id="cloudPassword" autocomplete="new-password"></label>
+  </div>
+  <div class="verbox" style="margin-top:8px">
+    <div class="vertext"><b id="cloudState">Не налаштовано</b><span class="muted" id="cloudInfo"></span></div>
+    <div class="verbtns">
+      <button class="btn sec small" id="cloudPushBtn" style="display:none">⟳ Надіслати зараз</button>
+      <button class="btn small" id="cloudSaveBtn">Підключити</button>
+    </div>
   </div>
   <h4 class="sect">⬆ Оновлення</h4>
   <div class="verbox">
@@ -5890,12 +5966,42 @@ async function openSettings() {
   $('#cfgPin').placeholder = c.has_pin ? '•••• (збережено)' : '';
   $('#cfgRounding').value = c.cash_rounding;
   setAutoClose(c.auto_close_time || '');
+  const cl = c.cloud || {};
+  $('#cloudUrl').value = cl.url || ''; $('#cloudKey').value = cl.key || ''; $('#cloudEmail').value = cl.email || '';
+  $('#cloudPassword').value = ''; $('#cloudPassword').placeholder = cl.has_password ? '•••••••• (збережено)' : '';
+  loadCloudStatus();
   document.querySelector(`input[name="authMode"][value="${c.auth_mode}"]`).checked = true;
   renderAuthMode();
   $('#settingsModal').classList.add('show');
   $('#cfgLicense').focus();
 }
 function closeSettings() { $('#settingsModal').classList.remove('show'); }
+// ---- хмарна база ----
+function renderCloud(st) {
+  const who = st.whoami || {}, wh = who.warehouse || {};
+  const ROLE = { admin: 'адміністратор', cashier: 'каса', storekeeper: 'склад', shop: 'інтернет-магазин' };
+  const state = $('#cloudState'), info = [];
+  if (!st.configured) { state.textContent = 'Не налаштовано'; state.style.color = ''; }
+  else if (st.ok === false && st.error) { state.textContent = '⚠ ' + st.error; state.style.color = 'var(--bad)'; }
+  else if (who.role) { state.textContent = `✔ Підключено: ${ROLE[who.role] || who.role}${wh.name ? ` · точка «${wh.name}»` : ' · точку не призначено'}`; state.style.color = 'var(--ok, #16a34a)'; }
+  else { state.textContent = 'Перевіряю…'; state.style.color = ''; }
+  if (st.configured) {
+    info.push(st.queue ? `у черзі ${st.queue}${st.queue_docs ? ` (документів ${st.queue_docs})` : ''}` : 'черга порожня');
+    if (st.queue_errors) info.push(`не прийнято ${st.queue_errors}: ${st.queue_last_error || ''}`);
+    if (st.last_push) info.push('надіслано ' + st.last_push.replace('T', ' ').slice(0, 16));
+  }
+  $('#cloudInfo').textContent = info.join(' · ');
+  $('#cloudPushBtn').style.display = st.configured && st.queue ? '' : 'none';
+}
+async function loadCloudStatus() { try { renderCloud(await api('/api/cloud/status')); } catch (e) { $('#cloudInfo').textContent = e.message; } }
+$('#cloudSaveBtn').onclick = e => busy(e.target, async () => {
+  const body = { url: $('#cloudUrl').value.trim(), key: $('#cloudKey').value.trim(), email: $('#cloudEmail').value.trim(),
+                 password: $('#cloudPassword').value };
+  try { renderCloud(await api('/api/cloud/save', body)); $('#cloudPassword').value = '';
+        toast(body.url ? 'Хмарна база підключена — дані надсилаються у фоні' : 'Хмарну базу вимкнено'); }
+  catch (err) { $('#cloudState').textContent = '⚠ ' + err.message; $('#cloudState').style.color = 'var(--bad)'; }
+});
+$('#cloudPushBtn').onclick = async () => { await api('/api/cloud/push', {}); setTimeout(loadCloudStatus, 2500); };
 document.querySelectorAll('input[name="authMode"]').forEach(r => r.onchange = renderAuthMode);
 document.querySelectorAll('.eye').forEach(b => b.onclick = () => {
   const i = document.getElementById(b.dataset.for); i.type = i.type === 'password' ? 'text' : 'password';
@@ -6406,6 +6512,7 @@ def main():
     cfg = load_config()
     APP = App(CheckboxAPI(cfg), LocalDB(), False,
               "Підключаюся до Checkbox…" if cfg else "Налаштування ще не заповнені")
+    APP.cloud.start()                   # хмарна база: фонова відправка черги (якщо налаштована)
     try:
         APP.purge_old()                 # прибрати чеки, старші за тиждень
     except Exception:  # noqa — очищення не повинне заважати запуску

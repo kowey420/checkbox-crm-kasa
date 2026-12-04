@@ -43,7 +43,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import ast
-          for f in ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py"):
+          for f in ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py"):
               ast.parse(open(f, encoding="utf-8").read(), feature_version=(3, 9))
               print("ok", f)
           PY
@@ -61,7 +61,7 @@ jobs:
       - name: Зібрати Kasa.exe
         run: >
           pyinstaller --noconfirm --clean --onefile --noconsole --name Kasa --icon kasa.ico
-          --hidden-import goods_csv --hidden-import kasa_update --hidden-import pystray._win32
+          --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32
           --collect-data certifi --add-data "kasa.ico;." checkbox_web.py
       - uses: actions/upload-artifact@v7
         with:
@@ -85,7 +85,7 @@ jobs:
           cp "mac/dist/Каса для Mac.zip" out/Kasa-mac.zip
           python - <<'PY'
           import zipfile
-          files = ["checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa.ico",
+          files = ["checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py", "kasa.ico",
                    "config.example.json", "Запустити касу.bat", "Запустити касу.command"]
           with zipfile.ZipFile("out/kasa-py.zip", "w", zipfile.ZIP_DEFLATED) as z:
               for f in files:

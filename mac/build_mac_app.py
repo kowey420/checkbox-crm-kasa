@@ -90,7 +90,7 @@ def build():
         }, f)
 
     shutil.copy(HERE / "kasa-launcher.sh", macos / "kasa")
-    for name in ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py"):
+    for name in ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py"):
         shutil.copy(SRC / name, res / "app" / name)
 
     # certifi: сертифікати для HTTPS (Python з python.org на Mac своїх не має)

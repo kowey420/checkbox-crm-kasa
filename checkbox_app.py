@@ -34,7 +34,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.7.4.2"      # версія каси; тег випуску на GitHub — v + ця версія
+APP_VERSION = "1.8.0.0-alpha1"      # версія каси; тег випуску на GitHub — v + ця версія
 # Репозиторій з випусками для оновлення («власник/назва»). Порожній — оновлення вимкнено.
 GITHUB_REPO = "kowey420/checkbox-crm-kasa"
 
@@ -131,7 +131,7 @@ def setup_logging():
 
 # ───────── Що пишемо в журнал із запитів: без паролів, пін-кодів і токенів ─────────
 _SECRET_KEYS = {"password", "pin_code", "pin", "access_token", "refresh_token", "token", "license_key",
-                "secret", "authorization", "x-license-key"}
+                "secret", "authorization", "x-license-key", "cloud_password", "apikey"}
 LOG_BODY_TEXT_MAX = 4000        # скільки символів тіла запиту показувати в тексті рядка журналу
 LOG_RESPONSE_TEXT_MAX = 2000    # … і відповіді (повністю — у record.extra.response)
 LOG_RESPONSE_MAX = 300000       # відповідь довша за це в extra обрізається (напр. великий список товарів)
@@ -1054,6 +1054,10 @@ class LocalDB:
         for col in ("shift_id", "shift_serial", "shift_opened_at", "shift_closed_at"):   # зміна чека
             if col not in scols:
                 self.con.execute(f"ALTER TABLE sales ADD COLUMN {col} TEXT")
+        # хмарна база (kasa_cloud): черга відправки й відбитки вже надісланих товарів
+        self.con.execute("""CREATE TABLE IF NOT EXISTS cloud_outbox (
+            id TEXT PRIMARY KEY, kind TEXT, payload TEXT, created_at TEXT, tries INTEGER DEFAULT 0, error TEXT)""")
+        self.con.execute("CREATE TABLE IF NOT EXISTS cloud_goods_sent (code TEXT PRIMARY KEY, hash TEXT, sent_at TEXT)")
         try:
             register_taxes(self.taxes())
         except sqlite3.OperationalError:
@@ -1260,6 +1264,20 @@ class LocalDB:
 
     def add_sale(self, receipt, payment_type, items, payment_label=None, payment_details=None,
                  receipt_type="SELL", related_id=None, total=None):
+        self._add_sale(receipt, payment_type, items, payment_label, payment_details, receipt_type, related_id, total)
+        kind = {"SELL": "SALE", "RETURN": "RETURN"}.get(receipt_type)
+        lines = [{"code": i.get("code"), "name": i.get("name"), "qty": i.get("qty"), "price": i.get("price")}
+                 for i in items or [] if str(i.get("code") or "").strip() and i.get("qty")]
+        if kind and lines and self.cloud_on():   # рух товару в хмару (чек уже фіскалізовано)
+            did = self.cloud_doc_id("receipt", receipt["id"])
+            self.cloud_enqueue("doc", did, {
+                "id": did, "kind": kind, "external_id": receipt["id"], "doc_no": receipt.get("fiscal_code"),
+                "total": total if total is not None else receipt.get("total_sum"),
+                "created_at": receipt.get("created_at") or datetime.now().astimezone().isoformat(timespec="seconds"),
+                "device": self.device_id(), "lines": lines, "meta": {"payment_type": payment_type}})
+
+    def _add_sale(self, receipt, payment_type, items, payment_label=None, payment_details=None,
+                  receipt_type="SELL", related_id=None, total=None):
         with self.con:
             self.con.execute(
                 "INSERT OR REPLACE INTO sales (receipt_id, created_at, fiscal_code, payment_type, "
@@ -1276,12 +1294,87 @@ class LocalDB:
 
     # --- документи поставки / списання ---
     def add_stock_doc(self, kind, supplier, doc_no, lines, total_cost):
+        at = datetime.now()
         with self.con:
             cur = self.con.execute(
                 "INSERT INTO stock_docs (kind, created_at, supplier, doc_no, lines, positions, total_cost, status) "
-                "VALUES (?,?,?,?,?,?,?,'LOCAL')", (kind, datetime.now().isoformat(timespec="seconds"), supplier, doc_no,
+                "VALUES (?,?,?,?,?,?,?,'LOCAL')", (kind, at.isoformat(timespec="seconds"), supplier, doc_no,
                                                    json.dumps(lines, ensure_ascii=False), len(lines), total_cost))
+        if self.cloud_on():
+            did = self.cloud_doc_id("stockdoc", cur.lastrowid)
+            self.cloud_enqueue("doc", did, {
+                "id": did, "kind": "SUPPLY" if kind == "IN" else "WRITEOFF", "party": supplier, "doc_no": doc_no,
+                "total": total_cost, "created_at": at.astimezone().isoformat(timespec="seconds"), "device": self.device_id(),
+                "lines": [{"code": l.get("code"), "name": l.get("name"), "qty": l.get("qty"), "cost": l.get("cost"),
+                           "is_weight": bool(l.get("is_weight"))} for l in lines]})
         return cur.lastrowid
+
+    # --- хмарна база: черга (kasa_cloud відправляє її фоновим потоком) ---
+    def set_meta(self, key, value):
+        with self.con:
+            self.con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+
+    def cloud_on(self):
+        return self.meta("cloud_enabled") == "1"
+
+    def device_id(self):
+        d = self.meta("device_id")
+        if not d:
+            d = str(uuid.uuid4())
+            self.set_meta("device_id", d)
+        return d
+
+    def cloud_doc_id(self, *parts):
+        return str(uuid.uuid5(uuid.UUID("6f1f2a5e-6b8e-4b7a-9a3c-1c2d3e4f5a6b"),
+                              ":".join(str(p) for p in (self.device_id(),) + parts)))
+
+    def cloud_enqueue(self, kind, oid, payload):
+        """Документ — лише раз (OR IGNORE); товар — остання версія (OR REPLACE за кодом)."""
+        verb = "INSERT OR REPLACE" if kind == "goods" else "INSERT OR IGNORE"
+        with self.con:
+            self.con.execute(f"{verb} INTO cloud_outbox (id, kind, payload, created_at) VALUES (?,?,?,?)",
+                             (oid, kind, json.dumps(payload, ensure_ascii=False), datetime.now().isoformat(timespec="seconds")))
+
+    def cloud_outbox(self, limit=500):
+        return [dict(r, payload=json.loads(r["payload"])) for r in self.con.execute(
+            "SELECT * FROM cloud_outbox ORDER BY kind = 'doc', created_at, rowid LIMIT ?", (limit,))]
+
+    def cloud_done(self, items, goods=False):
+        with self.con:
+            for i in items:
+                self.con.execute("DELETE FROM cloud_outbox WHERE id=? AND payload=?",   # не стерти новішу версію товару
+                                 (i["id"], json.dumps(i["payload"], ensure_ascii=False)))
+                if goods:
+                    self.con.execute("INSERT OR REPLACE INTO cloud_goods_sent VALUES (?,?,?)",
+                                     (i["payload"]["code"], i["payload"].get("_hash"), datetime.now().isoformat(timespec="seconds")))
+
+    def cloud_error(self, items, error):
+        with self.con:
+            self.con.executemany("UPDATE cloud_outbox SET tries = tries + 1, error = ? WHERE id = ?",
+                                 [(error[:500], i["id"]) for i in items])
+
+    def cloud_goods_hashes(self):
+        return {r["code"]: r["hash"] for r in self.con.execute("SELECT code, hash FROM cloud_goods_sent")}
+
+    def cloud_queue_stats(self):
+        r = self.con.execute("SELECT COUNT(*) AS n, SUM(kind='doc') AS docs, SUM(kind='goods') AS goods, "
+                             "SUM(error IS NOT NULL) AS errors, MIN(created_at) AS oldest FROM cloud_outbox").fetchone()
+        last = self.con.execute("SELECT error FROM cloud_outbox WHERE error IS NOT NULL ORDER BY rowid DESC LIMIT 1").fetchone()
+        return {"queue": r["n"] or 0, "queue_docs": r["docs"] or 0, "queue_goods": r["goods"] or 0,
+                "queue_errors": r["errors"] or 0, "queue_oldest": r["oldest"], "queue_last_error": last["error"] if last else None}
+
+    def all_goods_for_cloud(self):
+        ex = self.extras()
+        groups = {r["id"]: r["name"] for r in self.con.execute("SELECT id, name FROM goods_groups")}
+        out = []
+        for r in self.con.execute("SELECT * FROM goods"):
+            g = dict(r)
+            e = ex.get(str(g.get("code") or "").strip()) or {}
+            g["tax_codes"] = json.loads(g.get("tax_codes") or "[]")
+            g["group_name"] = groups.get(g.get("group_id"))
+            g["cost"], g["supplier"] = e.get("cost"), e.get("supplier")
+            out.append(g)
+        return out
 
     def set_stock_doc(self, doc_id, status, error=None):
         with self.con:

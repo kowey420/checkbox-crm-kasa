@@ -18,7 +18,7 @@ if not defined PY (
     exit /b 1
 )
 
-for %%f in (checkbox_app.py checkbox_web.py goods_csv.py kasa_update.py kasa.ico) do (
+for %%f in (checkbox_app.py checkbox_web.py goods_csv.py kasa_update.py kasa_cloud.py kasa.ico) do (
     if not exist "%%f" (
         echo Не знайдено %%f — покладіть цей файл поруч із «Зібрати exe.bat».
         pause
@@ -37,7 +37,7 @@ if errorlevel 1 (
 echo [2/3] Збираю Kasa.exe (1-2 хвилини)...
 %PY% -m PyInstaller --noconfirm --clean --log-level WARN ^
     --onefile --noconsole --name Kasa --icon kasa.ico ^
-    --hidden-import goods_csv --hidden-import kasa_update --hidden-import pystray._win32 --collect-data certifi ^
+    --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32 --collect-data certifi ^
     --add-data "kasa.ico;." ^
     checkbox_web.py
 if errorlevel 1 (
