@@ -285,7 +285,7 @@ class App:
     # ---- хмарна база (Supabase) ----
     def cloud_save(self, body):
         """Зберегти підключення й перевірити його (kasa_whoami). Порожня адреса — вимкнути хмару."""
-        url = str(body.get("url") or "").strip().rstrip("/")
+        url = kasa_cloud.clean_url(body.get("url"))
         if url and not re.match(r"^https://[\w.-]+(:\d+)?$", url) and not url.startswith("http://127.0.0.1"):
             raise UserError("Адреса проєкту — як у Supabase: https://<проєкт>.supabase.co")
         with APP_LOCK:

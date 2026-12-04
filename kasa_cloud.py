@@ -17,6 +17,7 @@
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -40,6 +41,15 @@ class CloudError(Exception):
         self.fatal, self.net_error = fatal, net_error
 
 
+def clean_url(url):
+    """Адреса проєкту: з Supabase часто копіюють разом із /rest/v1/ чи /auth/v1 — лишаємо лише https://xxx.supabase.co."""
+    url = re.sub(r"\s+", "", str(url or "")).rstrip("/")
+    url = re.sub(r"/(rest|auth)/v1(/.*)?$", "", url, flags=re.I).rstrip("/")
+    if url and "://" not in url:
+        url = "https://" + url
+    return url
+
+
 def doc_id(*parts):
     return str(uuid.uuid5(NS, ":".join(str(p) for p in parts)))
 
@@ -60,7 +70,7 @@ class CloudClient:
     """Supabase: вхід користувача (email + пароль) і виклик функцій kasa_* через REST (PostgREST)."""
 
     def __init__(self, url, key, email, password):
-        self.url = (url or "").strip().rstrip("/")
+        self.url = clean_url(url)
         self.key, self.email, self.password = (key or "").strip(), (email or "").strip(), password or ""
         self.http = net.Session()
         self.token = None
@@ -170,7 +180,7 @@ class CloudSync:
     # ---- налаштування ----
     def _client(self):
         cfg = self.get_config()
-        want = ((cfg.get("cloud_url") or "").strip().rstrip("/"), (cfg.get("cloud_key") or "").strip(),
+        want = (clean_url(cfg.get("cloud_url")), (cfg.get("cloud_key") or "").strip(),
                 (cfg.get("cloud_email") or "").strip(), cfg.get("cloud_password") or "")
         if not self.client or (self.client.url, self.client.key, self.client.email, self.client.password) != want:
             self.client = CloudClient(*want)
