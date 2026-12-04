@@ -325,6 +325,44 @@ class App:
         self.cloud.wake()
         return {"ok": True}
 
+    # ---- правки товарів → Checkbox автоматично (замість кнопки «Синхронізувати») ----
+    AUTO_PUSH_DELAY = 6          # с після останньої правки (кілька правок поспіль — одним імпортом)
+    AUTO_PUSH_RETRY = 60         # с між повторами, якщо Checkbox недоступний
+    _push_timer = None
+    _push_error = None
+
+    def schedule_push(self, delay=None):
+        if self._push_timer:
+            self._push_timer.cancel()
+        t = threading.Timer(self.AUTO_PUSH_DELAY if delay is None else delay, self._auto_push)
+        t.daemon = True
+        App._push_timer = t
+        t.start()
+
+    def _auto_push(self):
+        with APP_LOCK:
+            if not self.db.pending_count():
+                App._push_error = None
+                return
+            if not self.auth_ok:
+                return self.schedule_push(self.AUTO_PUSH_RETRY)
+            try:
+                n = self.push_pending()
+                App._push_error = None
+                log.info("Правки товарів відправлено в Checkbox автоматично: %d", n)
+            except (CheckboxError, net.RequestException, UserError) as e:
+                App._push_error = str(e)
+                log.warning("Правки товарів не відправлено, повторю через %d с: %s", self.AUTO_PUSH_RETRY, e)
+                return self.schedule_push(self.AUTO_PUSH_RETRY)
+        try:
+            with APP_LOCK:
+                self.sync(groups=False)      # локальна копія — з підтвердженими Checkbox даними
+        except (CheckboxError, net.RequestException, UserError) as e:
+            log.warning("Після відправки правок товари не оновлено: %s", e)
+
+    def pending_status(self):
+        return {"pending": self.db.pending_count(), "error": self._push_error}
+
     CLOUD_KIND = {"TRANSFER": "Переміщення", "SUPPLY": "Приймання (склад)", "WRITEOFF": "Списання (склад)",
                   "INVENTORY": "Інвентаризація (склад)", "SALE": "Продаж", "RETURN": "Повернення", "ORDER": "Замовлення"}
 
@@ -513,7 +551,7 @@ class App:
         if "group_id" in body:                        # група товару: id групи або None — без групи
             gid = body.get("group_id") or None
             if gid and not self.db.con.execute("SELECT 1 FROM goods_groups WHERE id=?", (gid,)).fetchone():
-                errors.append("групу не знайдено — синхронізуйте товари")
+                errors.append("групу не знайдено — оновіть сторінку")
             good["group_id"] = gid
         # собівартість (₴ → копійки) і постачальник — лише в касі
         cost, supplier = None, None
@@ -555,7 +593,7 @@ class App:
                 self.db.set_extra(good["code"], cost, supplier)
         if code_changed and pending_new:              # новий товар змінив код — собівартість переїжджає з ним
             self.db.move_extra(existing["code"], good["code"])
-        # лише локально: у Checkbox піде під час синхронізації (кнопка, відкриття/закриття зміни)
+        # лише локально: у Checkbox піде автоматично за кілька секунд (schedule_push)
         self.db.put_pending(good, existing)
         if stock is not None and good["code"] and self.db.cloud_on():   # фактичний залишок — інвентаризацією в хмару
             did = self.db.cloud_doc_id("card", good["code"], uuid.uuid4())
@@ -566,6 +604,7 @@ class App:
         if existing is not None and stock is None and prev_stock is not None:
             with self.db.con:                        # правку залишку знято — показуємо залишок Checkbox
                 self.db.con.execute("UPDATE goods SET count=? WHERE TRIM(code)=?", (cb_count, good["code"]))
+        self.schedule_push()
         return {"saved": True, "pending": self.db.pending_count()}
 
     def discard_good(self, body):
@@ -622,7 +661,7 @@ class App:
                     row = self.db.con.execute("SELECT id FROM goods WHERE TRIM(code)=? AND id NOT LIKE 'local-%'",
                                               (p["code"],)).fetchone()
                     if not row:
-                        raise CheckboxError("товару немає в Checkbox — синхронізуйте товари")
+                        raise CheckboxError("товару немає в Checkbox — оновіть сторінку")
                     current = self.call(self.api.get_good, row["id"])
                     self.call(self.api.update_good, row["id"], good_put_body(current, data))
                 done.append(p)
@@ -762,7 +801,7 @@ class App:
         """
         Синхронізація при відкритті/закритті зміни: помилка не зриває саму операцію зі зміною.
         Локальні правки відправляються завжди. Товари з порталу (звірка зі змінами, зробленими в кабінеті
-        Checkbox) — раз на день, перед першим відкриттям зміни; далі — лише кнопкою «Синхронізувати».
+        Checkbox) — раз на день, перед першим відкриттям зміни, і після кожної відправки правок.
         """
         try:
             if opening and not self._synced_today():
@@ -921,7 +960,7 @@ class App:
         for it in items:
             row = self.db.con.execute("SELECT * FROM goods WHERE id=?", (it.get("id"),)).fetchone()
             if not row:
-                raise UserError("Товар не знайдено в локальній базі — синхронізуйте товари")
+                raise UserError("Товар не знайдено в локальній базі — оновіть сторінку")
             qty = it.get("qty")
             if not isinstance(qty, int) or qty <= 0 or (not row["is_weight"] and qty % 1000):
                 raise UserError(f"Невірна кількість: {row['name']}")
@@ -1143,7 +1182,7 @@ class App:
                 errors.append("товар не знайдено — оновіть сторінку")
                 continue
             if row["pending"] == "new":
-                errors.append(f"«{row['name']}» ще не в Checkbox — спершу синхронізуйте")
+                errors.append(f"«{row['name']}» ще не в Checkbox — зачекайте кілька секунд")
             elif row["count"] is None:
                 errors.append(f"«{row['name']}»: залишок не ведеться — списувати нічого")
             elif qty > row["count"]:
@@ -1285,10 +1324,10 @@ class App:
         gid, parent = body.get("id") or None, body.get("parent_id") or None
         rows = {g["id"]: g for g in self.db.group_rows()}
         if parent and parent not in rows:
-            raise UserError("Батьківську групу не знайдено — синхронізуйте товари")
+            raise UserError("Батьківську групу не знайдено — оновіть сторінку")
         if gid:
             if gid not in rows:
-                raise UserError("Групу не знайдено — синхронізуйте товари")
+                raise UserError("Групу не знайдено — оновіть сторінку")
             x, n = parent, 0               # не можна вкласти групу саму в себе чи у власну підгрупу
             while x and n < 50:
                 if x == gid:
@@ -2006,6 +2045,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._run(APP.config, locked=False)
         if u.path == "/api/cloud/status":
             return self._run(APP.cloud_status, locked=False)
+        if u.path == "/api/cloud/public":   # для сторінки складу: адреса й publishable-ключ (не секрет), без паролів
+            cfg = APP.api.cfg
+            return self._send(200, {"url": kasa_cloud.clean_url(cfg.get("cloud_url")), "key": cfg.get("cloud_key") or ""})
+        if u.path in ("/sklad", "/sklad/", "/sklad/index.html"):
+            page = sklad_page()
+            if page is None:
+                return self._send(404, {"error": "Сторінки складу немає в цій збірці"})
+            return self._send(200, page, "text/html; charset=utf-8")
         if u.path == "/api/sales/fetch/status":   # прогрес фонового завантаження — без черги
             return self._run(APP.fetch_status, locked=False)
         if u.path == "/api/update/check":   # звернення до GitHub — без черги, щоб не гальмувати касу
@@ -2039,6 +2086,8 @@ class Handler(BaseHTTPRequestHandler):
             self._run(APP.shift, bool(q.get("fresh")))
         elif u.path == "/api/goods/next-code":
             self._run(APP.next_code)
+        elif u.path == "/api/pending":
+            self._run(APP.pending_status, locked=False)
         elif u.path == "/api/stock-docs":
             a = lambda k: (q.get(k) or [""])[0] or None
             self._run(APP.stock_docs, a("kind"), a("supplier"), a("from"), a("to"))
@@ -2207,6 +2256,7 @@ PAGE = r"""<!DOCTYPE html>
   header .spacer { flex: 1; }
   header small { color: var(--header-muted); }
   .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--badge); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
   .badge.open { background: var(--ok); }
   nav { display: flex; gap: 4px; padding: 0 20px; background: var(--card); border-bottom: 1px solid var(--line); }
   nav button { border: 0; background: none; padding: 12px 14px; font: inherit; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; }
@@ -2534,7 +2584,8 @@ PAGE = r"""<!DOCTYPE html>
   <span id="cashierName" class="who"></span>
   <span class="spacer"></span>
   <small>Товари оновлено: <span id="synced">—</span></small>
-  <button class="btn sec" id="syncBtn">⟳ Синхронізувати</button>
+  <span id="pendingBadge" class="badge" style="display:none"></span>
+  <a class="btn sec" id="skladBtn" href="/sklad/" target="_blank" rel="noopener" title="Клієнт складу (хмарна база Supabase)" style="text-decoration:none">📦 Склад</a>
   <button class="btn sec themebtn" id="themeBtn" title="Тема"></button>
   <button class="btn sec" id="settingsBtn" title="Налаштування підключення">⚙ Налаштування</button>
   <button class="btn sec" id="quitBtn" title="Зупинити касу">⏻ Вийти</button>
@@ -2627,7 +2678,7 @@ PAGE = r"""<!DOCTYPE html>
         <button class="btn sec" id="scanNewBtn" style="white-space:nowrap" title="Сканером: штрихкод → назва з відкритої бази → картка товару">▦ Сканувати новий товар</button>
         <button class="btn" id="goodAddBtn" style="white-space:nowrap">+ Додати товар</button>
       </div>
-      <p class="muted" style="font-size:12px;margin:6px 0 0">Клікніть товар, щоб змінити його. Зміни одразу діють у касі, а в Checkbox ідуть під час синхронізації (⟳, відкриття або закриття зміни).</p>
+      <p class="muted" style="font-size:12px;margin:6px 0 0">Клікніть товар, щоб змінити його. Зміни одразу діють у касі, а в Checkbox ідуть автоматично за кілька секунд.</p>
       <div class="viewbar"><div class="crumbs" id="gdCrumbs"></div>
         <div class="viewsw" id="gdView"><button data-v="tiles">▦ Плитки</button><button data-v="list">☰ Таблиця</button></div></div>
       <div class="tiles" id="gdTiles"></div>
@@ -3046,7 +3097,7 @@ PAGE = r"""<!DOCTYPE html>
         <span>Залишок, <span id="gStockUnit">шт</span></span><input type="text" id="gStock" inputmode="decimal" placeholder="0"></label>
       <span class="muted" style="font-size:12px;padding-bottom:10px" id="gStockNow"></span>
     </div>
-    <p class="muted" style="font-size:12px;margin:6px 0 0">Новий залишок піде в Checkbox під час синхронізації (імпорт з автопоставкою: у файлі — підсумковий залишок); у касі діє одразу.
+    <p class="muted" style="font-size:12px;margin:6px 0 0">Новий залишок піде в Checkbox автоматично за кілька секунд (імпорт з автопоставкою: у файлі — підсумковий залишок); у касі діє одразу.
       Checkbox сам порахує різницю й зробить поставку або списання.</p>
   </div>
   <p class="muted" style="font-size:12px;margin:10px 0 0" id="gNote"></p>
@@ -3308,7 +3359,7 @@ function renderTaxes(source) {
     return `<tr><td>${t.code}</td><td><span class="tax">${esc(t.symbol)}</span></td><td>${esc(t.label)}</td>
       <td class="num">${t.rate ?? 0}%</td><td class="num">${t.extra_rate ? t.extra_rate + '%' : '—'}</td>
       <td>${kind}</td><td class="num">${used || '<span class="muted">0</span>'}</td></tr>`;
-  }).join('') || '<tr><td colspan="7" class="muted">Ставок немає — натисніть «Синхронізувати»</td></tr>';
+  }).join('') || '<tr><td colspan="7" class="muted">Ставок немає — оновіть ставки кнопкою вище</td></tr>';
 }
 
 // Те саме правило, що й round_cash() у checkbox_app.py
@@ -3522,7 +3573,7 @@ function renderSearch() {
     $('#posCrumbs').innerHTML = q.trim() ? '<span>🔎 Пошук по всіх групах</span>' : crumbsHtml(posGroup, 'Усі товари');
     const inCart = g => { const c = cart.find(x => x.id === g.id); return c ? qtyStr(c.qty, g.is_weight).replace(/ (шт|кг)$/, '') : 0; };
     $('#posTilesGrid').innerHTML = tilesHtml(posGroup, q, { cartQty: inCart })
-      || '<p class="muted">Нічого не знайдено. Можливо, потрібна синхронізація.</p>';
+      || '<p class="muted">Нічого не знайдено./p>';
     return;
   }
   $('#posCrumbs').innerHTML = '';
@@ -3539,13 +3590,13 @@ function renderSearch() {
       <div class="r">${uah(g.price)} ₴<small class="${g.count === 0 ? 'zero' : ''}">${qtyStr(g.count, g.is_weight)}</small></div>
     </div>`;
   $('#results').innerHTML = groupTree(list, searching ? null : posGroup, searching, head, item)
-    || '<p class="muted">Нічого не знайдено. Можливо, потрібна синхронізація.</p>';
+    || '<p class="muted">Нічого не знайдено./p>';
 }
 function pendingBadge(g) {
   if (!g.pending) return '';
   if (g.pending_error) return ` <span class="pend err" title="Не вдалося відправити в Checkbox: ${esc(g.pending_error)}">⚠ не відправлено</span>`;
   return g.pending === 'new'
-    ? ' <span class="pend" title="Новий товар; у Checkbox з\'явиться під час синхронізації">● новий, не в Checkbox</span>'
+    ? ' <span class="pend" title="Новий товар; у Checkbox з\'явиться автоматично за кілька секунд">● новий, не в Checkbox</span>'
     : ' <span class="pend" title="Зміни ще не відправлені в Checkbox">● змінено локально</span>';
 }
 // швидкі фільтри за кліком на показник: нульовий залишок, без податку
@@ -3958,10 +4009,10 @@ function openGood(g) {
   $('#gTaxes').innerHTML = taxes.length ? taxes.map(t => `<label title="${esc(t.label)}">
       <input type="checkbox" value="${t.code}" ${sel.includes(t.code) ? 'checked' : ''}>
       <span class="tax">${esc(t.symbol || t.code)}</span> ${esc(t.label)}</label>`).join('')
-    : '<span class="muted">Довідник ставок порожній — синхронізуйте касу</span>';
+    : '<span class="muted">Довідник ставок порожній — оновіть ставки в «Товари → Податкові ставки»</span>';
   $('#gNote').textContent = (g && g.pending !== 'new')
-    ? 'Код змінити не можна: Checkbox розпізнає товари за кодом. Зміни підуть у Checkbox під час синхронізації (PUT /goods).'
-    : 'Товар одразу можна продавати; у Checkbox він з\'явиться під час синхронізації.';
+    ? 'Код змінити не можна: Checkbox розпізнає товари за кодом. Зміни підуть у Checkbox автоматично за кілька секунд.'
+    : 'Товар одразу можна продавати; у Checkbox він з\'явиться автоматично за кілька секунд.';
   $('#gGroupWrap').style.display = groupList.length ? '' : 'none';
   $('#gGroup').innerHTML = groupOptions(new Set(), g ? g.group_id : null, '— без групи —');
   // залишок: cb — залишок у Checkbox (без локальної правки), g.count — у касі (з правкою)
@@ -4075,7 +4126,7 @@ function renderSupply(hotId) {
 function supplyAdd(g, opts) {
   const doc = curDoc(), out = stockMode === 'out';
   if (out && g.count == null) { beep(false); return spHint(`«${g.name}»: залишок не ведеться — списувати нічого`, 'bad'); }
-  if (out && g.pending === 'new') { beep(false); return spHint(`«${g.name}» ще не в Checkbox — спершу синхронізуйте`, 'bad'); }
+  if (out && g.pending === 'new') { beep(false); return spHint(`«${g.name}» ще не в Checkbox — зачекайте кілька секунд`, 'bad'); }
   let l = doc.lines.find(x => x.id === g.id);
   if (l) {
     if (!g.is_weight) l.qty = (l.qty || 0) + 1000;
@@ -4272,7 +4323,7 @@ $('#spPost').onclick = e => busy(e.target, async () => {
     lines: supply.lines.map(l => ({ id: l.id, qty: l.qty, cost: l.cost })) });
   supply = { supplier: supply.supplier, doc: '', lines: [] }; saveSupply();
   toast(r.sent ? `Поставку проведено: ${r.positions} позицій на ${uah(r.total_cost)} ₴ — залишки в Checkbox оновлено`
-               : `Поставку проведено в касі (${r.positions} позицій), але в Checkbox не відправлено: ${r.error}. Каса повторить під час синхронізації.`, !r.sent);
+               : `Поставку проведено в касі (${r.positions} позицій), але в Checkbox не відправлено: ${r.error}. Каса повторить сама.`, !r.sent);
   await loadGoods(); renderSupply(); loadStockDocs(); $('#spScan').focus();
 });
 async function postWriteoff() {
@@ -4481,7 +4532,7 @@ $('#goodSave').onclick = async e => {
     }
     $('#goodModal').classList.remove('show');
     toast((editing ? 'Зміни збережено' : 'Товар додано') +
-      ' в касі. У Checkbox вони підуть під час синхронізації (⟳, відкриття або закриття зміни)' +
+      ' в касі. У Checkbox вони підуть автоматично за кілька секунд' +
       (body.stock != null && body.stock !== stockCb ? ', залишок — поставкою.' : '.'));
     editing = null;
     await scanNewSaved(body);
@@ -4652,7 +4703,7 @@ async function scanCode(q) {
     return renderScan();
   }
   const g = findByCode(q);
-  if (!g) { beep(false); return scanHint(`Товар «${q}» не знайдено. Перевірте код або синхронізуйте товари.`, 'bad'); }
+  if (!g) { beep(false); return scanHint(`Товар «${q}» не знайдено. Перевірте код.`, 'bad'); }
   if (g.is_weight) {
     scan.weightFor = g; $('#scanWeightRow').style.display = ''; $('#scanWeight').value = '';
     beep(true); scanHint(`Ваговий товар: ${g.name}. Введіть вагу в кілограмах і натисніть Enter`, 'warn');
@@ -5339,13 +5390,21 @@ $('#last').onclick = async e => {
 
 // --- синхронізація ---
 let pendingCount = 0;
-function renderPending(n) {
+// правки товарів каса відправляє в Checkbox сама за кілька секунд; тут — лише показ, що ще чекає
+let pendingTimer = null;
+function renderPending(n, err) {
   pendingCount = n || 0;
-  $('#syncBtn').textContent = pendingCount ? `⟳ Синхронізувати · ${pendingCount}` : '⟳ Синхронізувати';
-  $('#syncBtn').title = pendingCount
-    ? `Невідправлених змін товарів: ${pendingCount}. Вони підуть у Checkbox під час синхронізації.`
-    : 'Оновити товари з Checkbox';
-  $('#syncBtn').classList.toggle('attn', !!pendingCount);
+  const b = $('#pendingBadge');
+  b.style.display = pendingCount ? '' : 'none';
+  b.textContent = `⏳ Змін до Checkbox: ${pendingCount}`;
+  b.title = err ? `Не вдалося відправити: ${err}. Каса повторить сама.` : 'Правки товарів відправляються в Checkbox автоматично';
+  b.className = 'badge' + (err ? ' warn' : '');
+  clearTimeout(pendingTimer);
+  if (pendingCount) pendingTimer = setTimeout(pollPending, 5000);
+}
+async function pollPending() {
+  try { const r = await api('/api/pending'); const was = pendingCount; renderPending(r.pending, r.error);
+        if (was && !r.pending) loadGoods(); } catch (e) { pendingTimer = setTimeout(pollPending, 15000); }
 }
 function syncSummary(s) {      // s — результат синхронізації (кнопка або зміна)
   if (!s) return '';
@@ -5354,13 +5413,6 @@ function syncSummary(s) {      // s — результат синхроніза�
   if (s.push_error) t += ` · ⚠ зміни товарів не відправлено (${s.pending}): ${s.push_error}`;
   return t;
 }
-$('#syncBtn').onclick = e => busy(e.target, async () => {
-  const r = await api('/api/sync', {});
-  await loadGoods();
-  toast(`Синхронізовано товарів: ${r.count}, ставок: ${r.taxes}` + syncSummary(r) +
-    (r.no_tax.length ? ` · ⚠ без податку: ${r.no_tax.length}` : '') +
-    (r.bad_codes.length ? ` · ⚠ пробіли в коді: ${r.bad_codes.length}` : ''), !!r.push_error);
-});
 
 // --- зміна ---
 let shiftOpen = false;
@@ -6386,6 +6438,9 @@ def start_tray(url):
     def open_kasa(icon=None, item=None):
         webbrowser.open(url)
 
+    def open_sklad(icon=None, item=None):
+        webbrowser.open(url.rstrip("/") + "/sklad/")
+
     def open_log_file(icon=None, item=None):
         if hasattr(os, "startfile") and LOG_PATH.exists():
             try:
@@ -6410,6 +6465,7 @@ def start_tray(url):
 
     menu = pystray.Menu(
         pystray.MenuItem("Відкрити касу", open_kasa, default=True),
+        pystray.MenuItem("Відкрити склад", open_sklad),
         pystray.MenuItem("Відкрити папку з логами", open_logs),
         pystray.MenuItem("Відкрити поточний лог", open_log_file),
         pystray.Menu.SEPARATOR,
@@ -6498,6 +6554,15 @@ def update_check(force=False):
         return {"enabled": True, "current": APP_VERSION, "error": str(e)}
 
 
+def sklad_page():
+    """Клієнт складу (sklad/index.html): поруч зі скриптом або вбудований у Kasa.exe / Каса.app."""
+    for folder in (getattr(sys, "_MEIPASS", None), Path(__file__).resolve().parent):
+        f = Path(folder) / "sklad" / "index.html" if folder else None
+        if f and f.exists():
+            return f.read_bytes()
+    return None
+
+
 def update_install(target="stable"):
     """Встановити оновлення і перезапустити касу (сторінка дочекається й перезавантажиться)."""
     global RESTART_AFTER_STOP
@@ -6564,6 +6629,7 @@ def main():
     APP = App(CheckboxAPI(cfg), LocalDB(), False,
               "Підключаюся до Checkbox…" if cfg else "Налаштування ще не заповнені")
     APP.cloud.start()                   # хмарна база: фонова відправка черги (якщо налаштована)
+    APP.schedule_push(30)               # правки товарів, що лишились з минулого запуску, — у Checkbox
     try:
         APP.purge_old()                 # прибрати чеки, старші за тиждень
     except Exception:  # noqa — очищення не повинне заважати запуску

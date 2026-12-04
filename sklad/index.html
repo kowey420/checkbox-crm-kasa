@@ -109,8 +109,12 @@
     <p class="muted" style="margin-top:0">Та сама хмарна база Supabase, що й у каси. Користувач — з роллю <b>storekeeper</b> (склад)
       або <b>admin</b> у таблиці <code>kasa_profiles</code>.</p>
     <div style="display:grid;gap:10px">
-      <label>Адреса проєкту<input id="lgUrl" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
-      <label>Ключ (publishable / anon)<input id="lgKey" placeholder="sb_publishable_… або eyJ…" autocomplete="off" spellcheck="false"></label>
+      <div id="lgConn" style="display:grid;gap:10px">
+        <label>Адреса проєкту<input id="lgUrl" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
+        <label>Ключ (publishable / anon)<input id="lgKey" placeholder="sb_publishable_… або eyJ…" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <small class="muted" id="lgFromKasa" style="display:none">Підключення до бази — з налаштувань каси: <span id="lgKasaUrl"></span>
+        · <a href="#" id="lgShowConn">змінити</a></small>
       <label>Email<input id="lgEmail" type="email" autocomplete="username"></label>
       <label>Пароль<input id="lgPass" type="password" autocomplete="current-password"></label>
       <div class="hint" id="lgErr" style="color:var(--bad)"></div>
@@ -229,9 +233,35 @@
   <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="nSave">Створити й додати</button></div>
 </div></div>
 
+<!-- картка товару -->
+<div class="modal" id="editM"><div class="card" style="max-width:680px">
+  <div class="row between"><h3 id="eTitle">Картка товару</h3><button class="x" data-close>✕</button></div>
+  <div class="grid2" style="margin-top:12px">
+    <label style="grid-column:1/-1">Назва<input id="eName" maxlength="200"></label>
+    <label>Код<input id="eCode" maxlength="40"></label>
+    <label>УКТ ЗЕД (необов'язково)<input id="eUktzed" maxlength="20"></label>
+    <label style="grid-column:1/-1">Штрихкоди (через кому)<input id="eBarcodes" placeholder="4820000000010, 4820000000027"></label>
+    <label>Ціна продажу (базова), ₴<input id="ePrice" inputmode="decimal"></label>
+    <label><span>Ціна на точці «<span id="eWhName"></span>», ₴</span><input id="eWhPrice" inputmode="decimal" placeholder="як базова"></label>
+    <label>Собівартість, ₴<input id="eCost" inputmode="decimal" placeholder="—"></label>
+    <label>Постачальник<input id="eSupplier" list="supplierList" maxlength="120"></label>
+    <label>Група<input id="eGroup" list="groupList" maxlength="120"></label>
+    <div class="row" style="align-items:flex-end;gap:18px">
+      <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px"><input type="checkbox" id="eWeight"> Ваговий (кг)</label>
+      <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px"><input type="checkbox" id="eTrack"> Вести залишок</label>
+    </div>
+  </div>
+  <div class="warn" style="margin-top:12px">Зміни зберігаються в хмарній базі одразу. У касі й Checkbox картка оновиться, коли каса почне брати
+    довідник із хмари (наступний етап); до того правку на касі може перезаписати її власна версія товару.</div>
+  <div class="row between" style="margin-top:12px">
+    <button class="btn sec" id="eDelete" style="color:var(--bad)">🗑 Видалити товар</button>
+    <span class="row"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="eSave">Зберегти</button></span>
+  </div>
+</div></div>
+
 <!-- рух товару / перегляд документа -->
 <div class="modal" id="infoM"><div class="card" style="max-width:860px">
-  <div class="row between"><h3 id="infoT"></h3><button class="x" data-close>✕</button></div>
+  <div class="row between"><h3 id="infoT"></h3><span class="row"><button class="btn sec small" id="infoEdit" style="display:none">✎ Редагувати</button><button class="x" data-close>✕</button></span></div>
   <div id="infoB" style="margin-top:10px"></div>
   <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-close>Закрити</button></div>
 </div></div>
@@ -340,13 +370,27 @@ const KIND = { SUPPLY: '📥 Приймання', WRITEOFF: '📤 Списанн
                SALE: '🧾 Продаж', RETURN: '↩ Повернення', ORDER: '🛒 Замовлення' };
 const WRITEOFF_REASONS = ['Брак', 'Термін придатності', 'Пересорт', 'Втрата / нестача', 'Власні потреби', 'Інше'];
 
-function showLogin(err) {
-  $('#appView').style.display = 'none'; $('#loginView').style.display = '';
-  const c = LS.get('conn', {}); $('#lgUrl').value = c.url || ''; $('#lgKey').value = c.key || ''; $('#lgEmail').value = c.email || '';
-  $('#lgErr').textContent = err || ''; ($('#lgUrl').value ? $('#lgPass') : $('#lgUrl')).focus();
+// сторінку віддає каса (http://localhost:…/sklad/) — адресу й ключ бази беремо з її налаштувань
+async function kasaConn() {
+  if (!/^https?:/.test(location.protocol) || !/\/sklad\/?/.test(location.pathname)) return null;
+  try { const r = await fetch('/api/cloud/public', { cache: 'no-store' }); if (!r.ok) return null;
+        const c = await r.json(); return c.url && c.key ? c : null; } catch (e) { return null; }
 }
+async function showLogin(err) {
+  $('#appView').style.display = 'none'; $('#loginView').style.display = '';
+  const c = LS.get('conn', {}), k = await kasaConn();
+  $('#lgUrl').value = (k && !c.manual ? k.url : c.url) || ''; $('#lgKey').value = (k && !c.manual ? k.key : c.key) || '';
+  $('#lgEmail').value = c.email || '';
+  const fromKasa = !!k && !c.manual;
+  $('#lgConn').style.display = fromKasa ? 'none' : 'grid'; $('#lgFromKasa').style.display = fromKasa ? '' : 'none';
+  $('#lgKasaUrl').textContent = k ? k.url.replace(/^https?:\/\//, '') : '';
+  $('#lgErr').textContent = err || ''; ($('#lgUrl').value && $('#lgEmail').value ? $('#lgPass') : $('#lgUrl').value ? $('#lgEmail') : $('#lgUrl')).focus();
+}
+$('#lgShowConn').onclick = e => { e.preventDefault(); $('#lgConn').style.display = 'grid'; $('#lgFromKasa').style.display = 'none';
+  LS.set('conn', { ...LS.get('conn', {}), manual: true }); };
 $('#lgBtn').onclick = () => busy($('#lgBtn'), async () => {
-  const conn = { url: cleanUrl($('#lgUrl').value), key: $('#lgKey').value.trim(), email: $('#lgEmail').value.trim() };
+  const conn = { url: cleanUrl($('#lgUrl').value), key: $('#lgKey').value.trim(), email: $('#lgEmail').value.trim(),
+                 manual: LS.get('conn', {}).manual || false };
   if (!conn.url || !conn.key || !conn.email || !$('#lgPass').value) { $('#lgErr').textContent = 'Заповніть усі поля'; return; }
   LS.set('conn', conn); sbLoad();
   try { await signIn(conn.email, $('#lgPass').value); }
@@ -413,7 +457,7 @@ function renderStock() {
     <td class="num ${!g.track_stock ? 'zero' : g.qty < 0 ? 'neg' : g.qty === 0 ? 'zero' : ''}">${g.track_stock ? qtyStr(g.qty, g.is_weight) : '<small>не ведеться</small>'}</td>
     <td class="num"><small>${g.track_stock ? qtyStr(g.total_qty, g.is_weight) : ''}</small></td>
     <td class="num">${g.cost != null ? uah(g.cost) : '<span class="zero">—</span>'}</td>
-    <td class="num">${uah(g.price)}</td></tr>`).join('') || `<tr><td colspan="6" class="empty">${q ? 'Нічого не знайдено' : 'Товарів ще немає'}</td></tr>`;
+    <td class="num">${uah(g.wh_price ?? g.price)}${g.wh_price != null ? '<br><small>точка</small>' : ''}</td></tr>`).join('') || `<tr><td colspan="6" class="empty">${q ? 'Нічого не знайдено' : 'Товарів ще немає'}</td></tr>`;
   $('#stMore').textContent = list.length > MAX ? `Показано ${MAX} з ${list.length} — уточніть пошук` : '';
 }
 $('#stQ').oninput = renderStock;
@@ -421,16 +465,19 @@ $('#stF').onclick = e => { const b = e.target.closest('.chip'); if (!b) return; 
   $('#stF').querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === b)); renderStock(); };
 $('#stReload').onclick = e => busy(e.target, loadStock);
 $('#stRows').onclick = e => { const tr = e.target.closest('tr[data-code]'); if (tr) openHistory(byCode.get(tr.dataset.code)); };
+const canEdit = () => me && (me.role === 'admin' || me.role === 'storekeeper');
 async function openHistory(g) {
   if (!g) return;
   $('#infoT').textContent = g.name;
+  $('#infoEdit').style.display = canEdit() ? '' : 'none';
+  $('#infoEdit').onclick = () => { $('#infoM').classList.remove('show'); openEdit(g); };
   $('#infoB').innerHTML = '<p class="muted">Завантаження…</p>'; $('#infoM').classList.add('show');
   let h; try { h = await rpc('kasa_good_history', { code: g.code, warehouse: wh.id, lim: 300 }); } catch (e) { $('#infoB').textContent = e.message; return; }
   $('#infoB').innerHTML = `<div class="grid4" style="margin-bottom:12px">
       <div class="stat"><span class="muted">Залишок · ${esc(wh.name)}</span><b>${qtyStr(g.qty, g.is_weight)}</b></div>
       <div class="stat"><span class="muted">Усі склади</span><b>${qtyStr(g.total_qty, g.is_weight)}</b></div>
       <div class="stat"><span class="muted">Собівартість</span><b>${g.cost != null ? uah(g.cost) + ' ₴' : '—'}</b></div>
-      <div class="stat"><span class="muted">Ціна</span><b>${uah(g.price)} ₴</b></div></div>
+      <div class="stat"><span class="muted">Ціна${g.wh_price != null ? ' на точці' : ''}</span><b>${uah(g.wh_price ?? g.price)} ₴</b>${g.wh_price != null ? `<small class="muted">базова ${uah(g.price)}</small>` : ''}</div></div>
     <p class="muted" style="margin:0 0 8px">Код ${esc(g.code)}${(g.barcodes || []).length ? ' · штрихкод ' + esc(g.barcodes.join(', ')) : ''}${g.supplier ? ' · постачальник ' + esc(g.supplier) : ''}</p>
     <div style="max-height:50vh;overflow:auto"><table><thead><tr><th>Дата</th><th>Документ</th><th>Постачальник / причина</th><th class="num">Рух</th><th>Хто</th></tr></thead><tbody>
     ${h.map(m => `<tr><td>${fmtDT(m.created_at)}</td><td>${KIND[m.kind] || m.kind}${m.doc_no ? ' №' + esc(m.doc_no) : ''}</td>
@@ -622,6 +669,43 @@ $('#nSave').onclick = () => busy($('#nSave'), async () => {
   toast(`Створено товар «${name}»`); $('#dScan').focus();
 });
 
+// ════════════════ картка товару ════════════════
+let editGood = null;
+function openEdit(g) {
+  editGood = g;
+  $('#eTitle').textContent = 'Картка товару · ' + g.name;
+  $('#eName').value = g.name; $('#eCode').value = g.code; $('#eUktzed').value = g.uktzed || '';
+  $('#eBarcodes').value = (g.barcodes || []).join(', ');
+  $('#ePrice').value = uah(g.price); $('#eWhPrice').value = g.wh_price != null ? uah(g.wh_price) : ''; $('#eWhName').textContent = wh.name;
+  $('#eCost').value = g.cost != null ? uah(g.cost) : ''; $('#eSupplier').value = g.supplier || ''; $('#eGroup').value = g.group_name || '';
+  $('#eWeight').checked = !!g.is_weight; $('#eTrack').checked = g.track_stock !== false;
+  $('#editM').classList.add('show'); setTimeout(() => $('#eName').focus(), 30);
+}
+async function saveEdit(deleted) {
+  const g = editGood, price = parseMoney($('#ePrice').value), whp = parseMoney($('#eWhPrice').value), cost = parseMoney($('#eCost').value);
+  if (price == null || Number.isNaN(price)) return toast('Базова ціна — напр. 49.90', true);
+  if (Number.isNaN(whp) || Number.isNaN(cost)) return toast('Ціна й собівартість — напр. 18.50', true);
+  const barcodes = $('#eBarcodes').value.split(/[,;\s]+/).map(x => x.trim()).filter(Boolean);
+  const bad = barcodes.filter(b => !/^\d{4,14}$/.test(b));
+  if (bad.length) return toast('Штрихкод — лише цифри: ' + bad.join(', '), true);
+  if (!!g.is_weight !== $('#eWeight').checked && g.total_qty &&
+      !(await ask('Змінити тип товару (штучний ↔ ваговий), коли на складах уже є залишок? Кількості в документах лишаться як були.'))) return;
+  await rpc('kasa_update_good', { good: { id: g.id, code: $('#eCode').value.trim(), name: $('#eName').value.trim(),
+    uktzed: $('#eUktzed').value.trim() || null, barcodes, price, cost, supplier: $('#eSupplier').value.trim() || null,
+    group_name: $('#eGroup').value.trim() || null, is_weight: $('#eWeight').checked, track_stock: $('#eTrack').checked,
+    deleted: !!deleted, warehouse_id: wh.id, wh_price: whp } });
+  $('#editM').classList.remove('show');
+  toast(deleted ? `Товар «${g.name}» видалено` : `Збережено «${$('#eName').value.trim()}»`);
+  await loadStock();
+}
+$('#eSave').onclick = () => busy($('#eSave'), () => saveEdit(false));
+$('#eDelete').onclick = () => busy($('#eDelete'), async () => {
+  const g = editGood;
+  if (!(await ask(`Видалити «${g.name}» з довідника?${g.total_qty ? `\nНа складах ще ${qtyStr(g.total_qty, g.is_weight)} — залишок і історія збережуться в базі.` : ''}`,
+                  'Видалення товару', 'Видалити'))) return;
+  await saveEdit(true);
+});
+
 // ════════════════ журнал документів ════════════════
 function resetDocsFilter() { const t = new Date(), f = new Date(t); f.setDate(t.getDate() - 30); $('#jFrom').value = isoDay(f); $('#jTo').value = isoDay(t); }
 let docs = [];
@@ -644,6 +728,7 @@ $('#jReload').onclick = e => busy(e.target, loadDocs);
 $('#jRows').onclick = e => {
   const tr = e.target.closest('tr[data-i]'); if (!tr) return; const d = docs[+tr.dataset.i];
   $('#infoT').textContent = `${KIND[d.kind] || d.kind} · ${fmtDT(d.created_at)}`;
+  $('#infoEdit').style.display = 'none';
   const priced = d.kind === 'SALE' || d.kind === 'RETURN';
   $('#infoB').innerHTML = `<div class="grid4" style="margin-bottom:12px">
       <div class="stat"><span class="muted">Склад</span><b style="font-size:14px">${esc(d.warehouse)}${d.to_warehouse ? ' → ' + esc(d.to_warehouse) : ''}</b></div>

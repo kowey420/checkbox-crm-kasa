@@ -1,5 +1,5 @@
 -- ============================================================================
---  Хмарна база каси (Supabase / PostgreSQL) — схема v2 (v2: функції складу, вхідні документи каси)
+--  Хмарна база каси (Supabase / PostgreSQL) — схема v3 (v2: функції складу, вхідні документи каси; v3: редагування картки, ціни точок)
 --  Виконати один раз: Supabase → SQL Editor → New query → вставити весь файл → Run.
 --  Повторний запуск безпечний (CREATE … IF NOT EXISTS / OR REPLACE).
 --
@@ -169,7 +169,7 @@ declare p kasa_profiles; w kasa_warehouses;
 begin
   p := kasa_require(array['admin', 'cashier', 'storekeeper', 'shop']);
   select * into w from kasa_warehouses where id = p.warehouse_id;
-  return jsonb_build_object('user_id', p.user_id, 'role', p.role, 'name', p.name, 'schema', 2, 'server_time', now(),
+  return jsonb_build_object('user_id', p.user_id, 'role', p.role, 'name', p.name, 'schema', 3, 'server_time', now(),
     'warehouse', case when w.id is null then null else jsonb_build_object('id', w.id, 'name', w.name, 'kind', w.kind,
                                                                            'fiscal_number', w.fiscal_number) end,
     'warehouses', (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'kind', kind) order by name), '[]')
@@ -336,9 +336,10 @@ begin
       'id', g.id, 'code', g.code, 'name', g.name, 'barcodes', g.barcodes, 'is_weight', g.is_weight, 'price', g.price,
       'cost', g.cost, 'supplier', g.supplier, 'group_name', g.group_name, 'track_stock', g.track_stock,
       'uktzed', g.uktzed, 'tax_codes', g.tax_codes, 'updated_at', g.updated_at,
-      'qty', coalesce(s.qty, 0), 'total_qty', coalesce(t.qty, 0)) order by g.name), '[]')
+      'qty', coalesce(s.qty, 0), 'total_qty', coalesce(t.qty, 0), 'wh_price', pr.price) order by g.name), '[]')
     from kasa_goods g
     left join kasa_stock s on s.good_id = g.id and s.warehouse_id = wh
+    left join kasa_prices pr on pr.good_id = g.id and pr.warehouse_id = wh
     left join (select good_id, sum(qty) as qty from kasa_stock group by good_id) t on t.good_id = g.id
     where not g.deleted);
 end $$;
@@ -421,6 +422,54 @@ grant execute on function kasa_list_stock(uuid) to authenticated;
 grant execute on function kasa_list_documents(uuid, text[], date, date, text, int) to authenticated;
 grant execute on function kasa_good_history(text, uuid, int) to authenticated;
 grant execute on function kasa_inbox(bigint, int) to authenticated;
+
+-- ============================================================================
+--  v3: редагування картки товару (склад / адміністратор) і ціна на окремій точці
+-- ============================================================================
+-- good: {id, code, name, barcodes[], uktzed, is_weight, price, group_name, cost, supplier, track_stock, deleted,
+--        warehouse_id + wh_price (ціна на цій точці; null — як базова)}
+create or replace function kasa_update_good(good jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare p kasa_profiles; gid uuid := (good->>'id')::uuid; newcode text := trim(good->>'code'); dup text; wh uuid;
+begin
+  p := kasa_require(array['admin', 'storekeeper']);
+  if gid is null or not exists (select 1 from kasa_goods where id = gid) then
+    raise exception 'Товар не знайдено' using errcode = '22023';
+  end if;
+  if coalesce(newcode, '') = '' or coalesce(trim(good->>'name'), '') = '' then
+    raise exception 'Потрібні код і назва' using errcode = '22023';
+  end if;
+  select name into dup from kasa_goods where code = newcode and id <> gid;
+  if dup is not null then raise exception 'Код % уже має товар «%»', newcode, dup using errcode = '22023'; end if;
+  select g2.name into dup from kasa_goods g2
+   where g2.id <> gid and not g2.deleted and g2.barcodes && coalesce((select array_agg(x) from jsonb_array_elements_text(good->'barcodes') x where x <> ''), '{}')
+   limit 1;
+  if dup is not null then raise exception 'Штрихкод уже має товар «%»', dup using errcode = '22023'; end if;
+  if coalesce(good->>'group_name', '') <> '' then
+    insert into kasa_groups(name) values (good->>'group_name') on conflict (name) do nothing;
+  end if;
+  update kasa_goods set
+    code = newcode, name = trim(good->>'name'),
+    barcodes = coalesce((select array_agg(distinct x) from jsonb_array_elements_text(good->'barcodes') x where x <> ''), '{}'),
+    uktzed = nullif(good->>'uktzed', ''), is_weight = coalesce((good->>'is_weight')::boolean, is_weight),
+    price = coalesce((good->>'price')::bigint, price), group_name = nullif(good->>'group_name', ''),
+    cost = (good->>'cost')::bigint, supplier = nullif(good->>'supplier', ''),
+    track_stock = coalesce((good->>'track_stock')::boolean, track_stock),
+    deleted = coalesce((good->>'deleted')::boolean, deleted), updated_at = now(), updated_by = p.user_id
+  where id = gid;
+  wh := (good->>'warehouse_id')::uuid;
+  if wh is not null and good ? 'wh_price' then
+    if (good->>'wh_price') is null then
+      delete from kasa_prices where good_id = gid and warehouse_id = wh;
+    else
+      insert into kasa_prices(good_id, warehouse_id, price) values (gid, wh, (good->>'wh_price')::bigint)
+      on conflict (good_id, warehouse_id) do update set price = excluded.price, updated_at = now();
+    end if;
+  end if;
+  return jsonb_build_object('id', gid, 'saved', true, 'server_time', now());
+end $$;
+revoke all on function kasa_update_good(jsonb) from public, anon;
+grant execute on function kasa_update_good(jsonb) to authenticated;
 
 -- доступ до функцій: лише вхід користувача (не анонімний ключ)
 revoke all on function kasa_whoami() from public, anon;

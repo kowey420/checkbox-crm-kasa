@@ -62,7 +62,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --onefile --noconsole --name Kasa --icon kasa.ico
           --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32
-          --collect-data certifi --add-data "kasa.ico;." checkbox_web.py
+          --collect-data certifi --add-data "kasa.ico;." --add-data "sklad/index.html;sklad" checkbox_web.py
       - uses: actions/upload-artifact@v7
         with:
           name: windows

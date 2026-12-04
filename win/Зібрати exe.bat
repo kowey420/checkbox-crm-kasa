@@ -38,7 +38,7 @@ echo [2/3] Збираю Kasa.exe (1-2 хвилини)...
 %PY% -m PyInstaller --noconfirm --clean --log-level WARN ^
     --onefile --noconsole --name Kasa --icon kasa.ico ^
     --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32 --collect-data certifi ^
-    --add-data "kasa.ico;." ^
+    --add-data "kasa.ico;." --add-data "sklad\index.html;sklad" ^
     checkbox_web.py
 if errorlevel 1 (
     echo Збирання не вдалося — повідомлення про помилку вище.
