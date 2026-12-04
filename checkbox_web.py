@@ -194,7 +194,7 @@ class App:
         self.auth_ok = auth_ok
         self.auth_error = auth_error
         self.api_factory = api_factory
-        self.cloud = kasa_cloud.CloudSync(db, APP_LOCK, lambda: self.api.cfg)
+        self.cloud = kasa_cloud.CloudSync(db, APP_LOCK, lambda: self.api.cfg, self.apply_cloud_doc)
         self.cashier = None
         self.connecting = False     # True, поки при старті йде вхід і синхронізація
         self._shift = {"at": 0.0, "data": None}   # кеш стану зміни (див. shift_state)
@@ -324,6 +324,56 @@ class App:
     def cloud_push(self):
         self.cloud.wake()
         return {"ok": True}
+
+    CLOUD_KIND = {"TRANSFER": "Переміщення", "SUPPLY": "Приймання (склад)", "WRITEOFF": "Списання (склад)",
+                  "INVENTORY": "Інвентаризація (склад)", "SALE": "Продаж", "RETURN": "Повернення", "ORDER": "Замовлення"}
+
+    def apply_cloud_doc(self, doc):
+        """
+        Документ, проведений складом (чи адміністратором) для цієї точки: рух залишків — у касу як поставка
+        (+) чи списання (−), у Checkbox — тим самим імпортом з автопоставкою. Товари, яких у касі немає, —
+        пропускаються з попередженням (довідник із хмари — наступний етап).
+        """
+        with APP_LOCK:
+            lines_in = doc.get("lines") or []
+            out_lines, skipped, total = [], [], 0
+            for ln in lines_in:
+                code, qty = str(ln.get("code") or "").strip(), int(ln.get("qty") or 0)
+                row = self.db.con.execute("SELECT * FROM goods WHERE TRIM(code)=?", (code,)).fetchone()
+                if not qty:
+                    continue
+                if row is None or row["count"] is None:
+                    skipped.append(f"{code} {ln.get('name') or ''}".strip())
+                    continue
+                before = row["count"]
+                good = {"name": row["name"], "code": code, "price": row["price"], "barcode": row["barcode"],
+                        "uktzed": row["uktzed"], "is_weight": bool(row["is_weight"]), "tax_codes": good_tax_codes(row),
+                        "stock": before + qty}
+                if row["group_id"]:
+                    good["group_id"] = row["group_id"]
+                self.db.put_pending(good, row)
+                cost = ln.get("cost")
+                line_sum = (cost * abs(qty) + 500) // 1000 if cost is not None else None
+                total += line_sum or 0
+                out_lines.append({"code": code, "name": row["name"], "qty": abs(qty), "is_weight": bool(row["is_weight"]),
+                                  "cost": cost, "sum": line_sum, "before": before, "after": good["stock"], "delta": qty})
+            what = self.CLOUD_KIND.get(doc.get("kind"), doc.get("kind"))
+            src = doc.get("warehouse") if doc.get("kind") == "TRANSFER" else (doc.get("author") or "склад")
+            party = f"{what}: {src}" + (f" · {doc['party']}" if doc.get("party") else "")
+            if skipped:
+                log.warning("Документ складу %s: у касі немає товарів %s — пропущено", doc.get("id"), ", ".join(skipped))
+            if not out_lines:
+                return
+            kind = "IN" if sum(ln["delta"] for ln in out_lines) >= 0 else "OUT"
+            doc_id = self.db.add_stock_doc(kind, party[:120], doc.get("doc_no"), out_lines, total, cloud=False)
+            log.info("Документ складу → каса №%d (%s): %s", doc_id, party,
+                     "; ".join(f"{ln['code']} {ln['delta'] / 1000:+g}" for ln in out_lines))
+            try:
+                self.push_pending()
+                self.db.set_stock_doc(doc_id, "SENT")
+            except (CheckboxError, net.RequestException) as e:
+                self.db.set_stock_doc(doc_id, "PENDING", str(e))
+                log.warning("Документ складу №%d у касі проведено, у Checkbox піде з наступною синхронізацією: %s", doc_id, e)
 
     # ---- платіжний термінал ----
     def terminal_settings(self):
@@ -5989,6 +6039,7 @@ function renderCloud(st) {
     info.push(st.queue ? `у черзі ${st.queue}${st.queue_docs ? ` (документів ${st.queue_docs})` : ''}` : 'черга порожня');
     if (st.queue_errors) info.push(`не прийнято ${st.queue_errors}: ${st.queue_last_error || ''}`);
     if (st.last_push) info.push('надіслано ' + st.last_push.replace('T', ' ').slice(0, 16));
+    if (st.schema_old) info.push('⚠ схема бази застаріла — виконайте оновлений cloud/supabase_schema.sql (потрібно для документів складу)');
   }
   $('#cloudInfo').textContent = info.join(' · ');
   $('#cloudPushBtn').style.display = st.configured && st.queue ? '' : 'none';

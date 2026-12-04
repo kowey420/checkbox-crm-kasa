@@ -83,6 +83,7 @@ jobs:
           python mac/build_mac_app.py
           mkdir -p out
           cp "mac/dist/Каса для Mac.zip" out/Kasa-mac.zip
+          cp sklad/index.html out/Sklad.html
           python - <<'PY'
           import zipfile
           files = ["checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py", "kasa.ico",
@@ -90,6 +91,7 @@ jobs:
           with zipfile.ZipFile("out/kasa-py.zip", "w", zipfile.ZIP_DEFLATED) as z:
               for f in files:
                   z.write(f, f)
+              z.write("sklad/index.html", "sklad/index.html")
           print("kasa-py.zip:", files)
           PY
       - uses: actions/upload-artifact@v7
@@ -119,6 +121,7 @@ jobs:
             out/Kasa-mac.zip
             out/kasa-py.zip
             out/SHA256SUMS.txt
+            out/Sklad.html
           generate_release_notes: true
           # версія з дефісом (1.7.1.0-alpha1) — пре-реліз: каси його не бачать (беруть лише releases/latest)
           prerelease: ${{ contains(needs.check-version.outputs.tag, '-') }}

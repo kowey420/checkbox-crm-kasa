@@ -169,8 +169,9 @@ def _err_text(r):
 class CloudSync:
     """Фонова відправка черги. Усі звертання до checkbox.db — під lock (як і решта каси)."""
 
-    def __init__(self, db, lock, get_config):
+    def __init__(self, db, lock, get_config, on_inbox=None):
         self.db, self.lock, self.get_config = db, lock, get_config
+        self.on_inbox = on_inbox          # провести в касі документ складу для цієї точки (App.apply_cloud_doc)
         self.client = None
         self._wake = threading.Event()
         self._stop = False
@@ -211,6 +212,7 @@ class CloudSync:
                     with self.lock:
                         self.queue_changed_goods()       # зміни довідника (з Checkbox і з картки)
                     self.push()
+                    self.pull_inbox()
             except Exception as e:                    # noqa — потік не має падати
                 log.exception("Хмарна база: помилка фонової відправки: %s", e)
             self._wake.wait(PUSH_EVERY)
@@ -298,6 +300,44 @@ class CloudSync:
             self.state.update(ok=True, error=None, last_push=datetime.now().isoformat(timespec="seconds"))
         finally:
             self.state["pushing"] = False
+
+    # ---- вхідні: документи складу для цієї точки ----
+    def pull_inbox(self):
+        """
+        Переміщення на точку, приймання / списання / інвентаризація, які провів склад для цієї точки, —
+        у залишки каси (і в Checkbox). Перше підключення лише запам'ятовує, де кінець: усе попереднє вже
+        враховано в «Початкових залишках».
+        """
+        if not self.on_inbox:
+            return
+        c = self._client()
+        after = self.db.meta("cloud_inbox_seq")
+        baseline = after is None
+        after = int(after or 0)
+        applied = 0
+        while True:
+            try:
+                docs = c.rpc("kasa_inbox", {"after": after, "lim": 100}) or []
+            except CloudError as e:
+                if "немає функцій" in str(e):              # стара схема без kasa_inbox
+                    self.state["schema_old"] = True
+                    return
+                raise
+            for d in docs:
+                if not baseline:
+                    self.on_inbox(d)
+                    applied += 1
+                after = max(after, int(d["seq"]))
+                with self.lock:
+                    self.db.set_meta("cloud_inbox_seq", str(after))
+            if len(docs) < 100:
+                break
+        if baseline:
+            with self.lock:
+                self.db.set_meta("cloud_inbox_seq", str(after))
+            log.info("Хмарна база: документи складу — відлік із №%d (попередні враховано в початкових залишках)", after)
+        elif applied:
+            log.info("Хмарна база: проведено документів складу для цієї точки — %d", applied)
 
     def _failed(self, items, e):
         """True — пропустити ці записи й іти далі; False — зупинити цей прохід (немає зв'язку)."""

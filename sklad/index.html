@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Склад · Checkbox облік</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f5f7; --card: #fff; --surface: #fff; --subtle: #f6f7f9; --hover: #f3f4f6; --text: #1d2330; --muted: #6b7280; --line: #e5e7eb;
+    --accent: #2563eb; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
+    --accent-btn: #2563eb; --accent-btn-2: #1d4ed8; --ok-btn: #16a34a; --bad-btn: #dc2626;
+    --sec: #e5e7eb; --sec-hover: #d9dce1; --header: #1d2330; --header-muted: #b6bcc8; --toast: #1d2330;
+    --ok-bg: #ecfdf5; --ok-fg: #065f46; --bad-bg: #fef2f2; --bad-fg: #991b1b; --warn-bg: #fffbeb; --warn-fg: #92400e; --info-bg: #eff6ff;
+    --shadow: 0 10px 30px rgba(15, 23, 42, .18);
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0f1217; --card: #171b22; --surface: #1d222b; --subtle: #1b2028; --hover: #222833; --text: #e4e7ec; --muted: #8e98a8; --line: #2a313c;
+    --accent: #6ea2ff; --ok: #34d399; --warn: #fbbf24; --bad: #f87171;
+    --accent-btn: #2f6fe4; --accent-btn-2: #3b7cf2; --ok-btn: #15803d; --bad-btn: #c62828;
+    --sec: #262c36; --sec-hover: #2f3642; --header: #0a0d11; --header-muted: #8e98a8; --toast: #2a313c;
+    --ok-bg: rgba(52, 211, 153, .12); --ok-fg: #6ee7b7; --bad-bg: rgba(248, 113, 113, .13); --bad-fg: #fca5a5;
+    --warn-bg: rgba(251, 191, 36, .12); --warn-fg: #fcd34d; --info-bg: rgba(110, 162, 255, .13);
+    --shadow: 0 10px 30px rgba(0, 0, 0, .55);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { background: var(--header); color: #fff; display: flex; align-items: center; gap: 14px; padding: 10px 20px; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; white-space: nowrap; }
+  header .grow { flex: 1; }
+  header select { width: auto; min-width: 200px; background: rgba(255,255,255,.08); color: #fff; border-color: rgba(255,255,255,.18); }
+  header select option { color: var(--text); background: var(--surface); }
+  header small { color: var(--header-muted); }
+  header .btn.sec { background: rgba(255,255,255,.1); color: #fff; }
+  header .btn.sec:hover { background: rgba(255,255,255,.18); }
+  main { display: grid; grid-template-columns: 220px 1fr; gap: 18px; padding: 18px 20px 40px; max-width: 1400px; margin: 0 auto; }
+  nav.side { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px; align-self: start; position: sticky; top: 12px; }
+  nav.side button { display: flex; width: 100%; align-items: center; gap: 10px; border: 0; background: none; color: var(--text); font: inherit;
+    padding: 10px 12px; border-radius: 8px; cursor: pointer; text-align: left; }
+  nav.side button:hover { background: var(--hover); }
+  nav.side button.on { background: var(--accent-btn); color: #fff; font-weight: 600; }
+  nav.side .n { margin-left: auto; font-size: 12px; opacity: .75; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .pane { display: none; } .pane.on { display: block; }
+  h2 { margin: 0 0 12px; font-size: 18px; } h3 { margin: 0; font-size: 16px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .muted { color: var(--muted); }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  input, select { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: var(--surface); color: inherit; }
+  input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  input[type=checkbox] { width: auto; accent-color: var(--accent-btn); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .btn { border: 0; border-radius: 8px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; background: var(--accent-btn); color: #fff; white-space: nowrap; }
+  .btn:hover { background: var(--accent-btn-2); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn.sec { background: var(--sec); color: var(--text); } .btn.sec:hover { background: var(--sec-hover); }
+  .btn.ok { background: var(--ok-btn); } .btn.bad { background: var(--bad-btn); }
+  .btn.small { padding: 6px 11px; font-size: 13px; }
+  .x { border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 4px 8px; border-radius: 6px; }
+  .x:hover { background: var(--hover); color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 700; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  .num { text-align: right; white-space: nowrap; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: var(--hover); }
+  td small { color: var(--muted); }
+  .neg { color: var(--bad); font-weight: 600; } .zero { color: var(--muted); } .pos { color: var(--ok); }
+  .scan { font-size: 16px; padding: 12px 14px; border: 2px solid var(--accent); }
+  .qty { display: inline-flex; align-items: center; gap: 4px; }
+  .qty input { width: 90px; text-align: right; padding: 6px 8px; }
+  .lines input.cost { width: 100px; text-align: right; padding: 6px 8px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line); background: var(--surface); color: var(--text); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+  .chip.on { background: var(--accent-btn); border-color: var(--accent-btn); color: #fff; }
+  .stat { background: var(--subtle); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 18px; }
+  .hint { min-height: 20px; font-size: 13px; margin-top: 6px; }
+  .tag { font-size: 11px; border-radius: 6px; padding: 2px 7px; background: var(--subtle); border: 1px solid var(--line); white-space: nowrap; }
+  .modal { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: none; align-items: flex-start; justify-content: center; padding: 5vh 16px; z-index: 40; overflow: auto; }
+  .modal.show { display: flex; }
+  .modal .card { width: 100%; max-width: 760px; box-shadow: var(--shadow); }
+  :root[data-theme="dark"] .modal { background: rgba(0, 0, 0, .6); }
+  #toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 60; max-width: 420px; }
+  .toast { background: var(--toast); color: #fff; padding: 10px 14px; border-radius: 10px; box-shadow: var(--shadow); font-size: 13px; }
+  .toast.bad { background: var(--bad-btn); }
+  .login { max-width: 460px; margin: 8vh auto; }
+  .login .card { padding: 22px; }
+  .warn { background: var(--warn-bg); color: var(--warn-fg); border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+  .empty { padding: 18px 10px; color: var(--muted); }
+  .tbl { overflow-x: auto; }
+  @media (max-width: 860px) {
+    main { grid-template-columns: 1fr; padding: 12px; }
+    nav.side { position: static; display: flex; overflow-x: auto; gap: 4px; }
+    nav.side button { width: auto; white-space: nowrap; }
+    .grid4 { grid-template-columns: 1fr 1fr; } .grid2 { grid-template-columns: 1fr; }
+    header select { min-width: 0; flex: 1; }
+  }
+</style>
+</head>
+<body>
+<!-- ───────── вхід ───────── -->
+<div id="loginView" class="login" style="display:none">
+  <div class="card">
+    <h2>📦 Склад · вхід</h2>
+    <p class="muted" style="margin-top:0">Та сама хмарна база Supabase, що й у каси. Користувач — з роллю <b>storekeeper</b> (склад)
+      або <b>admin</b> у таблиці <code>kasa_profiles</code>.</p>
+    <div style="display:grid;gap:10px">
+      <label>Адреса проєкту<input id="lgUrl" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
+      <label>Ключ (publishable / anon)<input id="lgKey" placeholder="sb_publishable_… або eyJ…" autocomplete="off" spellcheck="false"></label>
+      <label>Email<input id="lgEmail" type="email" autocomplete="username"></label>
+      <label>Пароль<input id="lgPass" type="password" autocomplete="current-password"></label>
+      <div class="hint" id="lgErr" style="color:var(--bad)"></div>
+      <button class="btn" id="lgBtn">Увійти</button>
+    </div>
+  </div>
+</div>
+
+<!-- ───────── застосунок ───────── -->
+<div id="appView" style="display:none">
+  <header>
+    <h1>📦 Склад</h1>
+    <select id="whSel" title="Склад або точка, з якою працюєте"></select>
+    <span class="grow"></span>
+    <small id="whoLbl"></small>
+    <button class="btn sec small" id="themeBtn" title="Світла / темна тема">◐</button>
+    <button class="btn sec small" id="logoutBtn">Вийти</button>
+  </header>
+  <main>
+    <nav class="side" id="nav">
+      <button data-p="stock" class="on">📦 Залишки <span class="n" id="nStock"></span></button>
+      <button data-p="doc" data-k="SUPPLY">📥 Приймання <span class="n" id="nSUPPLY"></span></button>
+      <button data-p="doc" data-k="WRITEOFF">📤 Списання <span class="n" id="nWRITEOFF"></span></button>
+      <button data-p="doc" data-k="TRANSFER">🔁 Переміщення <span class="n" id="nTRANSFER"></span></button>
+      <button data-p="doc" data-k="INVENTORY">📋 Інвентаризація <span class="n" id="nINVENTORY"></span></button>
+      <button data-p="docs">🗂 Документи</button>
+    </nav>
+    <section>
+      <!-- залишки -->
+      <div class="pane card on" id="p-stock">
+        <div class="row between"><h2 style="margin:0">Залишки <span class="muted" id="stWh" style="font-weight:400"></span></h2>
+          <button class="btn sec small" id="stReload">⟳ Оновити</button></div>
+        <div class="grid4" style="margin:12px 0">
+          <div class="stat"><span class="muted">Позицій з залишком</span><b id="sPos">—</b></div>
+          <div class="stat"><span class="muted">Сума за собівартістю</span><b id="sCost">—</b></div>
+          <div class="stat"><span class="muted">Нуль</span><b id="sZero">—</b></div>
+          <div class="stat"><span class="muted">У мінусі</span><b id="sNeg">—</b></div>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <input id="stQ" placeholder="🔍 Назва, код або штрихкод" style="flex:1;min-width:220px">
+          <div class="chips" id="stF">
+            <button class="chip on" data-f="all">Усі</button><button class="chip" data-f="has">Є</button>
+            <button class="chip" data-f="zero">Нуль</button><button class="chip" data-f="neg">Мінус</button>
+          </div>
+        </div>
+        <div class="tbl"><table>
+          <thead><tr><th>Товар</th><th>Група</th><th class="num">Залишок</th><th class="num">Усі склади</th>
+            <th class="num">Собівартість</th><th class="num">Ціна</th></tr></thead>
+          <tbody id="stRows"></tbody></table></div>
+        <div class="muted" id="stMore" style="font-size:12px;margin-top:6px"></div>
+      </div>
+
+      <!-- документ -->
+      <div class="pane card" id="p-doc">
+        <div class="row between"><h2 style="margin:0" id="dTitle">Приймання</h2><small class="muted" id="dSub"></small></div>
+        <div class="grid2" style="margin-top:12px" id="dFields"></div>
+        <div class="warn" id="dWarn" style="display:none;margin-top:10px"></div>
+        <div class="row" style="margin-top:12px;flex-wrap:nowrap">
+          <input id="dScan" class="scan" autocomplete="off" spellcheck="false" placeholder="▦ Скануйте штрихкод (або код / назва і Enter)" style="flex:1">
+          <button class="btn sec" id="dPickBtn">📋 Зі списку</button>
+        </div>
+        <div class="hint" id="dHint"></div>
+        <div class="tbl"><table class="lines">
+          <thead id="dHead"></thead><tbody id="dLines"></tbody></table></div>
+        <div class="row between" style="margin-top:12px">
+          <span class="muted" id="dTotal"></span>
+          <span class="row"><button class="btn sec" id="dClear">Очистити</button><button class="btn ok" id="dPost">✔ Провести</button></span>
+        </div>
+      </div>
+
+      <!-- журнал -->
+      <div class="pane card" id="p-docs">
+        <div class="row between"><h2 style="margin:0">Документи <span class="muted" id="jWh" style="font-weight:400"></span></h2>
+          <button class="btn sec small" id="jReload">⟳ Оновити</button></div>
+        <div class="row" style="margin:12px 0;align-items:flex-end">
+          <label>Тип<select id="jKind" style="min-width:190px">
+            <option value="">Усі</option><option value="SUPPLY">Приймання</option><option value="WRITEOFF">Списання</option>
+            <option value="TRANSFER">Переміщення</option><option value="INVENTORY">Інвентаризація</option>
+            <option value="SALE">Продаж (каса)</option><option value="RETURN">Повернення (каса)</option></select></label>
+          <label>Від<input type="date" id="jFrom" style="width:160px"></label>
+          <label>До<input type="date" id="jTo" style="width:160px"></label>
+          <label style="flex:1;min-width:180px">Постачальник / причина<input id="jParty" placeholder="пошук"></label>
+        </div>
+        <div class="tbl"><table>
+          <thead><tr><th>Дата</th><th>Документ</th><th>Склад</th><th>Постачальник / причина</th><th class="num">Позицій</th>
+            <th class="num">Сума</th><th>Хто</th></tr></thead>
+          <tbody id="jRows"></tbody></table></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- вибір товару -->
+<div class="modal" id="pickM"><div class="card">
+  <div class="row between"><h3>📋 Вибір товару</h3><button class="x" data-close>✕</button></div>
+  <input id="pickQ" placeholder="🔍 Назва, код або штрихкод" style="margin:12px 0 8px" autocomplete="off">
+  <div style="max-height:55vh;overflow:auto"><table><thead><tr><th>Товар</th><th class="num">Залишок</th><th class="num">У документі</th></tr></thead>
+    <tbody id="pickRows"></tbody></table></div>
+  <div class="row between" style="margin-top:10px"><small class="muted" id="pickMore"></small><button class="btn" data-close>Готово</button></div>
+</div></div>
+
+<!-- новий товар -->
+<div class="modal" id="newM"><div class="card" style="max-width:560px">
+  <div class="row between"><h3>Новий товар</h3><button class="x" data-close>✕</button></div>
+  <p class="muted" style="margin:6px 0 12px">Товару з таким штрихкодом / кодом ще немає в базі.</p>
+  <div class="grid2">
+    <label style="grid-column:1/-1">Назва<input id="nName" maxlength="200"></label>
+    <label>Код<input id="nCode" maxlength="40"></label>
+    <label>Штрихкод<input id="nBarcode" maxlength="40"></label>
+    <label>Ціна продажу, ₴<input id="nPrice" inputmode="decimal" placeholder="0.00"></label>
+    <label>Група<input id="nGroup" list="groupList"></label>
+    <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px"><input type="checkbox" id="nWeight"> Ваговий (кг)</label>
+  </div>
+  <datalist id="groupList"></datalist>
+  <div class="warn" style="margin-top:12px">Товар з'явиться в хмарній базі. У касі й Checkbox — коли каса почне брати довідник із хмари (наступний етап).</div>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="nSave">Створити й додати</button></div>
+</div></div>
+
+<!-- рух товару / перегляд документа -->
+<div class="modal" id="infoM"><div class="card" style="max-width:860px">
+  <div class="row between"><h3 id="infoT"></h3><button class="x" data-close>✕</button></div>
+  <div id="infoB" style="margin-top:10px"></div>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-close>Закрити</button></div>
+</div></div>
+
+<!-- підтвердження -->
+<div class="modal" id="askM"><div class="card" style="max-width:480px">
+  <h3 id="askT">Підтвердження</h3><p id="askB" style="white-space:pre-line"></p>
+  <div class="row" style="justify-content:flex-end"><button class="btn sec" id="askNo">Скасувати</button><button class="btn" id="askOk">Так</button></div>
+</div></div>
+
+<datalist id="supplierList"></datalist>
+<div id="toasts"></div>
+
+<script>
+'use strict';
+// ════════════════ утиліти ════════════════
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uah = k => (Number(k || 0) / 100).toFixed(2);
+const qtyStr = (q, w) => w ? (q / 1000).toFixed(3) + ' кг' : (q / 1000).toLocaleString('uk-UA', { maximumFractionDigits: 3 }) + ' шт';
+const qtyIn = (q, w) => w ? (q / 1000).toFixed(3).replace(/\.?0+$/, '') : String(Math.round(q / 1000));
+const parseQty = (s, w) => { const v = parseFloat(String(s).replace(',', '.').replace(/\s/g, '')); if (isNaN(v) || v < 0) return null;
+  return w ? Math.round(v * 1000) : (Number.isInteger(v) ? v * 1000 : null); };
+const parseMoney = s => { s = String(s ?? '').trim().replace(',', '.'); if (!s) return null; return /^\d+(\.\d{1,2})?$/.test(s) ? Math.round(parseFloat(s) * 100) : NaN; };
+const p2 = n => String(n).padStart(2, '0');
+const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+const fmtDT = s => { const d = new Date(s); return isNaN(d) ? '' : `${isoDay(d)} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
+const LS = { get(k, d) { try { const v = localStorage.getItem('sklad_' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+             set(k, v) { try { localStorage.setItem('sklad_' + k, JSON.stringify(v)); } catch (e) {} },
+             del(k) { try { localStorage.removeItem('sklad_' + k); } catch (e) {} } };
+function toast(msg, bad) {
+  const t = document.createElement('div'); t.className = 'toast' + (bad ? ' bad' : ''); t.textContent = msg;
+  $('#toasts').appendChild(t); setTimeout(() => t.remove(), bad ? 8000 : 4000);
+}
+function ask(text, title, okText) {
+  return new Promise(res => {
+    $('#askT').textContent = title || 'Підтвердження'; $('#askB').textContent = text; $('#askOk').textContent = okText || 'Так';
+    $('#askM').classList.add('show'); $('#askOk').focus();
+    const done = v => { $('#askM').classList.remove('show'); $('#askOk').onclick = $('#askNo').onclick = null; res(v); };
+    $('#askOk').onclick = () => done(true); $('#askNo').onclick = () => done(false);
+  });
+}
+async function busy(btn, fn) { btn.disabled = true; try { return await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } }
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() :
+  'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
+document.querySelectorAll('.modal').forEach(m => {
+  m.addEventListener('click', e => { if (e.target === m || e.target.closest('[data-close]')) m.classList.remove('show'); });
+});
+document.addEventListener('keydown', e => {          // Esc закриває верхнє вікно (крім підтвердження — там «Скасувати»)
+  if (e.key !== 'Escape') return;
+  const open = [...document.querySelectorAll('.modal.show')].pop();
+  if (!open) return;
+  if (open.id === 'askM') $('#askNo').click(); else open.classList.remove('show');
+  if (curPane === 'doc') $('#dScan').focus();
+});
+
+// тема
+const setTheme = t => { document.documentElement.dataset.theme = t; LS.set('theme', t); };
+setTheme(LS.get('theme', matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+$('#themeBtn').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+
+// ════════════════ Supabase: вхід і виклик функцій kasa_* ════════════════
+const cleanUrl = u => { u = String(u || '').replace(/\s+/g, '').replace(/\/+$/, '').replace(/\/(rest|auth)\/v1(\/.*)?$/i, '');
+  return u && !/^https?:\/\//.test(u) ? 'https://' + u : u; };
+const sb = { url: '', key: '', tok: null };
+function sbLoad() { const c = LS.get('conn', {}); sb.url = c.url || ''; sb.key = c.key || ''; sb.tok = LS.get('tok', null); }
+async function sbFetch(path, body, auth) {
+  let r;
+  try {
+    r = await fetch(sb.url + path, { method: 'POST', headers: { apikey: sb.key, 'Content-Type': 'application/json',
+      ...(auth ? { Authorization: 'Bearer ' + auth } : {}) }, body: JSON.stringify(body || {}) });
+  } catch (e) { throw new Error('Немає зв\'язку з базою: ' + e.message); }
+  const txt = await r.text(); let data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) {}
+  if (!r.ok) {
+    const m = data && (data.message || data.msg || data.error_description || data.error) || txt.slice(0, 200) || ('HTTP ' + r.status);
+    const err = new Error(data && data.code === 'PGRST202' ? 'У базі немає функцій складу — виконайте оновлений cloud/supabase_schema.sql' : m);
+    err.status = r.status; throw err;
+  }
+  return data;
+}
+function saveTok(d) {
+  sb.tok = { access: d.access_token, refresh: d.refresh_token, exp: d.expires_at ? d.expires_at * 1000 : Date.now() + (d.expires_in || 3600) * 1000 };
+  LS.set('tok', sb.tok);
+}
+async function signIn(email, pass) { saveTok(await sbFetch('/auth/v1/token?grant_type=password', { email, password: pass })); }
+async function ensureTok() {
+  if (sb.tok && sb.tok.exp - 60000 > Date.now()) return;
+  if (!sb.tok || !sb.tok.refresh) throw Object.assign(new Error('Потрібно увійти'), { relogin: true });
+  try { saveTok(await sbFetch('/auth/v1/token?grant_type=refresh_token', { refresh_token: sb.tok.refresh })); }
+  catch (e) { if (e.status >= 400 && e.status < 500) { LS.del('tok'); throw Object.assign(new Error('Сесія завершилась — увійдіть знову'), { relogin: true }); } throw e; }
+}
+async function rpc(fn, args) {
+  for (let i = 0; i < 2; i++) {
+    try { await ensureTok(); return await sbFetch('/rest/v1/rpc/' + fn, args, sb.tok.access); }
+    catch (e) {
+      if (e.status === 401 && i === 0) { sb.tok.exp = 0; continue; }
+      if (e.relogin) showLogin(e.message);
+      throw e;
+    }
+  }
+}
+
+// ════════════════ стан ════════════════
+let me = null, wh = null, goods = [], byBarcode = new Map(), byCode = new Map();
+const KIND = { SUPPLY: '📥 Приймання', WRITEOFF: '📤 Списання', TRANSFER: '🔁 Переміщення', INVENTORY: '📋 Інвентаризація',
+               SALE: '🧾 Продаж', RETURN: '↩ Повернення', ORDER: '🛒 Замовлення' };
+const WRITEOFF_REASONS = ['Брак', 'Термін придатності', 'Пересорт', 'Втрата / нестача', 'Власні потреби', 'Інше'];
+
+function showLogin(err) {
+  $('#appView').style.display = 'none'; $('#loginView').style.display = '';
+  const c = LS.get('conn', {}); $('#lgUrl').value = c.url || ''; $('#lgKey').value = c.key || ''; $('#lgEmail').value = c.email || '';
+  $('#lgErr').textContent = err || ''; ($('#lgUrl').value ? $('#lgPass') : $('#lgUrl')).focus();
+}
+$('#lgBtn').onclick = () => busy($('#lgBtn'), async () => {
+  const conn = { url: cleanUrl($('#lgUrl').value), key: $('#lgKey').value.trim(), email: $('#lgEmail').value.trim() };
+  if (!conn.url || !conn.key || !conn.email || !$('#lgPass').value) { $('#lgErr').textContent = 'Заповніть усі поля'; return; }
+  LS.set('conn', conn); sbLoad();
+  try { await signIn(conn.email, $('#lgPass').value); }
+  catch (e) { $('#lgErr').textContent = /invalid/i.test(e.message) ? 'Невірний email або пароль' : e.message; return; }
+  $('#lgPass').value = ''; await start();
+});
+$('#lgPass').onkeydown = e => { if (e.key === 'Enter') $('#lgBtn').click(); };
+$('#logoutBtn').onclick = () => { LS.del('tok'); sb.tok = null; showLogin(''); };
+
+async function start() {
+  try { me = await rpc('kasa_whoami'); }
+  catch (e) { if (!e.relogin) showLogin(e.message); return; }
+  if (me.role === 'shop') { showLogin('Користувач інтернет-магазину не має доступу до складу'); return; }
+  $('#loginView').style.display = 'none'; $('#appView').style.display = '';
+  const ROLE = { admin: 'адміністратор', storekeeper: 'склад', cashier: 'каса' };
+  $('#whoLbl').textContent = `${me.name || LS.get('conn', {}).email || ''} · ${ROLE[me.role] || me.role}`;
+  const list = me.role === 'cashier' ? (me.warehouse ? [me.warehouse] : []) : me.warehouses;
+  if (!list.length) { toast('У базі немає складів — додайте їх (cloud/setup_example.sql)', true); return; }
+  $('#whSel').innerHTML = list.map(w => `<option value="${w.id}">${esc(w.name)}${w.kind === 'warehouse' ? ' · склад' : w.kind === 'online' ? ' · інтернет' : ''}</option>`).join('');
+  const saved = LS.get('wh', null);
+  $('#whSel').value = list.some(w => w.id === saved) ? saved : (me.warehouse && list.some(w => w.id === me.warehouse.id) ? me.warehouse.id : list[0].id);
+  $('#whSel').disabled = list.length < 2;
+  await selectWh();
+  showPane(LS.get('pane', 'stock'), LS.get('kind', 'SUPPLY'));
+}
+$('#whSel').onchange = () => selectWh();
+async function selectWh() {
+  wh = me.warehouses.find(w => w.id === $('#whSel').value) || me.warehouse;
+  LS.set('wh', wh.id);
+  $('#stWh').textContent = $('#jWh').textContent = '· ' + wh.name;
+  await loadStock();
+  if (curPane === 'docs') loadDocs();
+  if (curPane === 'doc') renderDoc();
+}
+
+// ════════════════ залишки ════════════════
+let stFilter = 'all';
+async function loadStock() {
+  try { goods = await rpc('kasa_list_stock', { warehouse: wh.id }); } catch (e) { toast(e.message, true); return; }
+  byBarcode = new Map(); byCode = new Map();
+  for (const g of goods) { byCode.set(String(g.code).trim(), g); for (const b of g.barcodes || []) byBarcode.set(b, g); }
+  const groups = [...new Set(goods.map(g => g.group_name).filter(Boolean))].sort();
+  $('#groupList').innerHTML = groups.map(x => `<option>${esc(x)}</option>`).join('');
+  const sup = [...new Set(goods.map(g => g.supplier).filter(Boolean))].sort();
+  $('#supplierList').innerHTML = sup.map(x => `<option>${esc(x)}</option>`).join('');
+  renderStock();
+}
+const match = (g, q) => { q = q.toLowerCase(); return g.name.toLowerCase().includes(q) || String(g.code).toLowerCase() === q
+  || String(g.code).toLowerCase().startsWith(q) || (g.barcodes || []).some(b => b.includes(q)); };
+function renderStock() {
+  const tracked = goods.filter(g => g.track_stock);
+  $('#sPos').textContent = tracked.filter(g => g.qty > 0).length;
+  $('#sCost').textContent = uah(tracked.reduce((a, g) => a + (g.qty > 0 && g.cost ? Math.round(g.cost * g.qty / 1000) : 0), 0)) + ' ₴';
+  $('#sZero').textContent = tracked.filter(g => g.qty === 0).length;
+  $('#sNeg').textContent = tracked.filter(g => g.qty < 0).length;
+  $('#nStock').textContent = goods.length || '';
+  const q = $('#stQ').value.trim();
+  let list = goods.filter(g => (!q || match(g, q)) && (stFilter === 'all' || (g.track_stock &&
+    (stFilter === 'has' ? g.qty > 0 : stFilter === 'zero' ? g.qty === 0 : g.qty < 0))));
+  const MAX = 500;
+  $('#stRows').innerHTML = list.slice(0, MAX).map(g => `<tr class="click" data-code="${esc(g.code)}">
+    <td>${esc(g.name)}<br><small>код ${esc(g.code)}${(g.barcodes || []).length ? ' · ' + esc(g.barcodes[0]) : ''}${g.is_weight ? ' · ваговий' : ''}</small></td>
+    <td><small>${esc(g.group_name || '')}</small></td>
+    <td class="num ${!g.track_stock ? 'zero' : g.qty < 0 ? 'neg' : g.qty === 0 ? 'zero' : ''}">${g.track_stock ? qtyStr(g.qty, g.is_weight) : '<small>не ведеться</small>'}</td>
+    <td class="num"><small>${g.track_stock ? qtyStr(g.total_qty, g.is_weight) : ''}</small></td>
+    <td class="num">${g.cost != null ? uah(g.cost) : '<span class="zero">—</span>'}</td>
+    <td class="num">${uah(g.price)}</td></tr>`).join('') || `<tr><td colspan="6" class="empty">${q ? 'Нічого не знайдено' : 'Товарів ще немає'}</td></tr>`;
+  $('#stMore').textContent = list.length > MAX ? `Показано ${MAX} з ${list.length} — уточніть пошук` : '';
+}
+$('#stQ').oninput = renderStock;
+$('#stF').onclick = e => { const b = e.target.closest('.chip'); if (!b) return; stFilter = b.dataset.f;
+  $('#stF').querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === b)); renderStock(); };
+$('#stReload').onclick = e => busy(e.target, loadStock);
+$('#stRows').onclick = e => { const tr = e.target.closest('tr[data-code]'); if (tr) openHistory(byCode.get(tr.dataset.code)); };
+async function openHistory(g) {
+  if (!g) return;
+  $('#infoT').textContent = g.name;
+  $('#infoB').innerHTML = '<p class="muted">Завантаження…</p>'; $('#infoM').classList.add('show');
+  let h; try { h = await rpc('kasa_good_history', { code: g.code, warehouse: wh.id, lim: 300 }); } catch (e) { $('#infoB').textContent = e.message; return; }
+  $('#infoB').innerHTML = `<div class="grid4" style="margin-bottom:12px">
+      <div class="stat"><span class="muted">Залишок · ${esc(wh.name)}</span><b>${qtyStr(g.qty, g.is_weight)}</b></div>
+      <div class="stat"><span class="muted">Усі склади</span><b>${qtyStr(g.total_qty, g.is_weight)}</b></div>
+      <div class="stat"><span class="muted">Собівартість</span><b>${g.cost != null ? uah(g.cost) + ' ₴' : '—'}</b></div>
+      <div class="stat"><span class="muted">Ціна</span><b>${uah(g.price)} ₴</b></div></div>
+    <p class="muted" style="margin:0 0 8px">Код ${esc(g.code)}${(g.barcodes || []).length ? ' · штрихкод ' + esc(g.barcodes.join(', ')) : ''}${g.supplier ? ' · постачальник ' + esc(g.supplier) : ''}</p>
+    <div style="max-height:50vh;overflow:auto"><table><thead><tr><th>Дата</th><th>Документ</th><th>Постачальник / причина</th><th class="num">Рух</th><th>Хто</th></tr></thead><tbody>
+    ${h.map(m => `<tr><td>${fmtDT(m.created_at)}</td><td>${KIND[m.kind] || m.kind}${m.doc_no ? ' №' + esc(m.doc_no) : ''}</td>
+      <td>${esc(m.party || '')}</td><td class="num ${m.qty < 0 ? 'neg' : 'pos'}">${m.qty > 0 ? '+' : ''}${qtyStr(m.qty, g.is_weight)}</td>
+      <td><small>${esc(m.author)}</small></td></tr>`).join('') || '<tr><td colspan="5" class="empty">Рухів по цьому складу ще не було</td></tr>'}
+    </tbody></table></div>`;
+}
+
+// ════════════════ документ: приймання / списання / переміщення / інвентаризація ════════════════
+let curPane = 'stock', kind = 'SUPPLY';
+const drafts = {};
+const draft = () => drafts[kind] || (drafts[kind] = LS.get('draft_' + kind, null) || { id: uuid(), lines: [], party: '', doc_no: '', to: '' });
+const saveDraft = () => { LS.set('draft_' + kind, draft()); updateCounts(); };
+function updateCounts() { for (const k of ['SUPPLY', 'WRITEOFF', 'TRANSFER', 'INVENTORY']) {
+  const d = drafts[k] || LS.get('draft_' + k, null); $('#n' + k).textContent = d && d.lines.length ? d.lines.length : ''; } }
+
+function showPane(p, k) {
+  curPane = p; if (k) kind = k; LS.set('pane', p); LS.set('kind', kind);
+  document.querySelectorAll('.pane').forEach(x => x.classList.toggle('on', x.id === 'p-' + p));
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.p === p && (p !== 'doc' || b.dataset.k === kind)));
+  if (p === 'doc') { renderDoc(); setTimeout(() => $('#dScan').focus(), 30); }
+  if (p === 'docs') { if (!$('#jFrom').value) resetDocsFilter(); loadDocs(); }
+  if (p === 'stock') renderStock();
+}
+$('#nav').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) showPane(b.dataset.p, b.dataset.k); };
+
+function renderDoc(hotCode) {
+  const d = draft();
+  $('#dTitle').textContent = KIND[kind] + ' · ' + wh.name;
+  $('#dSub').textContent = { SUPPLY: 'Скануйте товари підряд; кількість і собівартість можна змінити',
+    WRITEOFF: 'Списати можна не більше, ніж є на складі', TRANSFER: 'Товар зникне з цього складу й з\'явиться на складі призначення',
+    INVENTORY: 'Вкажіть фактичну кількість — різницю база порахує й проведе сама' }[kind];
+  const others = me.warehouses.filter(w => w.id !== wh.id);
+  $('#dFields').innerHTML = kind === 'SUPPLY'
+    ? `<label>Постачальник<input id="fParty" list="supplierList" maxlength="120" value="${esc(d.party)}"></label>
+       <label>№ накладної (необов'язково)<input id="fDocNo" maxlength="60" value="${esc(d.doc_no)}"></label>`
+    : kind === 'WRITEOFF'
+    ? `<label>Причина<select id="fParty">${WRITEOFF_REASONS.map(r => `<option ${r === d.party ? 'selected' : ''}>${r}</option>`).join('')}</select></label>
+       <label>Коментар / № акта (необов'язково)<input id="fDocNo" maxlength="60" value="${esc(d.doc_no)}"></label>`
+    : kind === 'TRANSFER'
+    ? `<label>Куди<select id="fTo"><option value="">— оберіть склад —</option>${others.map(w => `<option value="${w.id}" ${w.id === d.to ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select></label>
+       <label>Коментар (необов'язково)<input id="fParty" maxlength="120" value="${esc(d.party)}"></label>`
+    : `<label>Коментар (необов'язково)<input id="fParty" maxlength="120" value="${esc(d.party)}" placeholder="напр. планова інвентаризація"></label><div></div>`;
+  if (kind === 'WRITEOFF' && !d.party) { d.party = WRITEOFF_REASONS[0]; }
+  for (const [id, f] of [['#fParty', 'party'], ['#fDocNo', 'doc_no'], ['#fTo', 'to']]) {
+    const el = $(id); if (el) el.oninput = el.onchange = () => { d[f] = el.value; saveDraft(); };
+  }
+  const missingTo = kind === 'TRANSFER' && !others.length;
+  $('#dWarn').style.display = missingTo ? '' : 'none';
+  $('#dWarn').textContent = missingTo ? 'Немає іншого складу, куди переміщувати — додайте його в kasa_warehouses' : '';
+  const cost = kind === 'SUPPLY', inv = kind === 'INVENTORY';
+  $('#dHead').innerHTML = `<tr><th>Товар</th><th class="num">Залишок</th><th class="num">${inv ? 'Фактично' : 'Кількість'}</th>
+    ${cost ? '<th class="num">Собівартість, ₴</th><th class="num">Сума, ₴</th>' : inv ? '<th class="num">Різниця</th>' : '<th class="num">Стане</th>'}<th></th></tr>`;
+  let total = 0;
+  $('#dLines').innerHTML = d.lines.map((l, i) => {
+    const g = byCode.get(l.code) || { qty: 0, name: l.name, is_weight: l.is_weight }, w = !!l.is_weight;
+    const sum = cost && l.cost != null ? Math.round(l.cost * l.qty / 1000) : null; if (sum) total += sum;
+    const after = kind === 'SUPPLY' ? g.qty + l.qty : g.qty - l.qty, diff = l.qty - g.qty;
+    const over = (kind === 'WRITEOFF' || kind === 'TRANSFER') && l.qty > g.qty;
+    return `<tr data-i="${i}" style="${l.code === hotCode ? 'background:var(--info-bg)' : ''}">
+      <td>${esc(l.name)}<br><small>код ${esc(l.code)}${w ? ' · ваговий' : ''}</small></td>
+      <td class="num"><small>${qtyStr(g.qty, w)}</small></td>
+      <td class="num"><span class="qty"><button class="btn sec small" data-a="minus">−</button>
+        <input data-f="qty" inputmode="decimal" value="${l.qty || inv ? qtyIn(l.qty, w) : ''}" placeholder="${w ? 'кг' : 'шт'}">
+        <button class="btn sec small" data-a="plus">+</button></span></td>
+      ${cost ? `<td class="num"><input class="cost" data-f="cost" inputmode="decimal" value="${l.cost != null ? uah(l.cost) : ''}" placeholder="0.00"></td>
+                <td class="num">${sum != null ? uah(sum) : '<span class="zero">—</span>'}</td>`
+        : inv ? `<td class="num ${diff < 0 ? 'neg' : diff > 0 ? 'pos' : 'zero'}">${diff > 0 ? '+' : ''}${qtyStr(diff, w)}</td>`
+        : `<td class="num ${over || after < 0 ? 'neg' : ''}">${qtyStr(after, w)}${over ? '<br><small>більше, ніж є</small>' : ''}</td>`}
+      <td><button class="x" data-a="del" title="Прибрати">✕</button></td></tr>`;
+  }).join('') || `<tr><td colspan="6" class="empty">Відскануйте перший товар або оберіть «Зі списку»</td></tr>`;
+  $('#dTotal').textContent = d.lines.length ? `Позицій: ${d.lines.length}` + (cost ? ` · сума: ${uah(total)} ₴` : '') : '';
+  $('#dPost').textContent = { SUPPLY: '✔ Провести приймання', WRITEOFF: '✔ Провести списання', TRANSFER: '✔ Провести переміщення',
+                              INVENTORY: '✔ Провести інвентаризацію' }[kind];
+  $('#dPost').className = 'btn ' + (kind === 'WRITEOFF' ? 'bad' : 'ok');
+  $('#dPost').disabled = !d.lines.length;
+}
+function hint(t, kindc) { const h = $('#dHint'); h.textContent = t || ''; h.style.color = kindc === 'bad' ? 'var(--bad)' : kindc === 'ok' ? 'var(--ok)' : ''; }
+function addLine(g, q) {
+  const d = draft(); let l = d.lines.find(x => x.code === String(g.code).trim());
+  if (kind === 'INVENTORY') {                        // інвентаризація: перший скан — 1 (або вага), далі +1
+    if (!l) { l = { code: String(g.code).trim(), name: g.name, is_weight: !!g.is_weight, qty: g.is_weight ? 0 : 1000 }; d.lines.unshift(l); }
+    else if (!g.is_weight) l.qty += 1000;
+  } else {
+    if (!l) { l = { code: String(g.code).trim(), name: g.name, is_weight: !!g.is_weight, qty: 0, cost: kind === 'SUPPLY' ? (g.cost ?? null) : null }; d.lines.unshift(l); }
+    else { d.lines.splice(d.lines.indexOf(l), 1); d.lines.unshift(l); }
+    if (q != null) l.qty += q; else if (!g.is_weight) l.qty += 1000;
+  }
+  saveDraft(); renderDoc(l.code);
+  if (g.is_weight && q == null) { const inp = document.querySelector('#dLines tr[data-i="0"] input[data-f=qty]'); if (inp) { inp.focus(); inp.select(); }
+    hint(`${g.name}: введіть вагу, кг`); }
+  else hint(`${g.name}: ${qtyStr(l.qty, l.is_weight)}`, 'ok');
+}
+$('#dScan').onkeydown = e => {
+  if (e.key !== 'Enter') return; e.preventDefault();
+  const q = $('#dScan').value.trim(); if (!q) return; $('#dScan').value = '';
+  const g = byBarcode.get(q) || byCode.get(q);
+  if (g) return addLine(g);
+  const found = goods.filter(x => match(x, q));
+  if (found.length === 1) return addLine(found[0]);
+  if (found.length > 1) return openPick(q);
+  if (kind === 'SUPPLY') return openNew(q);
+  hint(`«${q}» не знайдено в базі`, 'bad');
+};
+$('#dLines').onclick = e => {
+  const tr = e.target.closest('tr[data-i]'), a = e.target.closest('[data-a]'); if (!tr || !a) return;
+  const d = draft(), l = d.lines[+tr.dataset.i], step = l.is_weight ? 100 : 1000;
+  if (a.dataset.a === 'del') d.lines.splice(+tr.dataset.i, 1);
+  if (a.dataset.a === 'plus') l.qty += step;
+  if (a.dataset.a === 'minus') l.qty = Math.max(0, l.qty - step);
+  saveDraft(); renderDoc(); $('#dScan').focus();
+};
+$('#dLines').addEventListener('change', e => {
+  const tr = e.target.closest('tr[data-i]'); if (!tr) return;
+  const l = draft().lines[+tr.dataset.i];
+  if (e.target.dataset.f === 'qty') { const v = parseQty(e.target.value, l.is_weight);
+    if (v == null) { toast(l.is_weight ? 'Вага — число, напр. 1.25' : 'Кількість штучного товару — ціле число', true); }
+    else l.qty = v; }
+  if (e.target.dataset.f === 'cost') { const v = parseMoney(e.target.value);
+    if (Number.isNaN(v)) toast('Собівартість — напр. 18.50', true); else l.cost = v; }
+  saveDraft(); setTimeout(() => renderDoc(), 0);      // не перемальовувати таблицю посеред втрати фокусу
+});
+$('#dLines').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input')) { e.target.blur(); $('#dScan').focus(); } });
+$('#dClear').onclick = async () => { if (draft().lines.length && !(await ask('Очистити документ? Відскановані товари буде прибрано.'))) return;
+  drafts[kind] = { id: uuid(), lines: [], party: kind === 'WRITEOFF' ? WRITEOFF_REASONS[0] : '', doc_no: '', to: '' }; saveDraft(); renderDoc(); hint(''); $('#dScan').focus(); };
+$('#dPost').onclick = () => busy($('#dPost'), async () => {
+  const d = draft();
+  const lines = d.lines.filter(l => kind === 'INVENTORY' || l.qty > 0);
+  if (!lines.length) return toast('Вкажіть кількість', true);
+  if (kind === 'TRANSFER' && !d.to) return toast('Оберіть склад, куди переміщуєте', true);
+  if (kind === 'SUPPLY' && !String(d.party || '').trim()) return toast('Вкажіть постачальника', true);
+  if (kind === 'WRITEOFF' || kind === 'TRANSFER') {
+    const over = lines.filter(l => l.qty > ((byCode.get(l.code) || {}).qty || 0));
+    if (over.length) return toast(`Більше, ніж є на складі: ${over.map(l => l.name).join(', ')}`, true);
+  }
+  const to = me.warehouses.find(w => w.id === d.to);
+  const what = { SUPPLY: `Провести приймання від «${d.party}»`, WRITEOFF: `Списати (${d.party})`,
+    TRANSFER: `Перемістити зі складу «${wh.name}» на «${to ? to.name : ''}»`, INVENTORY: 'Провести інвентаризацію' }[kind];
+  if (!(await ask(`${what}: позицій ${lines.length}?`, KIND[kind], 'Провести'))) return;
+  const total = kind === 'SUPPLY' ? lines.reduce((a, l) => a + (l.cost != null ? Math.round(l.cost * l.qty / 1000) : 0), 0) : null;
+  // id документа сталий для чернетки: якщо зв'язок обірветься після проведення, повтор не задвоїть рух
+  const r = await rpc('kasa_post_document', { doc: { id: d.id, kind, warehouse_id: wh.id, to_warehouse_id: d.to || null,
+    party: String(d.party || '').trim() || null, doc_no: String(d.doc_no || '').trim() || null, total,
+    created_at: new Date().toISOString(), device: 'sklad-web',
+    lines: lines.map(l => ({ code: l.code, name: l.name, qty: l.qty, cost: l.cost ?? null, is_weight: l.is_weight })) } });
+  toast(r && r.duplicate ? 'Документ уже був проведений раніше' : `${KIND[kind]} проведено: позицій ${lines.length}`);
+  drafts[kind] = { id: uuid(), lines: [], party: kind === 'WRITEOFF' ? WRITEOFF_REASONS[0] : '', doc_no: '', to: d.to };
+  saveDraft(); await loadStock(); renderDoc(); hint(''); $('#dScan').focus();
+});
+
+// вибір зі списку
+function openPick(q) { $('#pickQ').value = q || ''; renderPick(); $('#pickM').classList.add('show'); setTimeout(() => $('#pickQ').focus(), 30); }
+function renderPick() {
+  const q = $('#pickQ').value.trim(), inDoc = new Map(draft().lines.map(l => [l.code, l.qty]));
+  const list = goods.filter(g => !q || match(g, q)), MAX = 200;
+  $('#pickRows').innerHTML = list.slice(0, MAX).map(g => `<tr class="click" data-code="${esc(g.code)}">
+    <td>${esc(g.name)}<br><small>код ${esc(g.code)}${(g.barcodes || [])[0] ? ' · ' + esc(g.barcodes[0]) : ''}</small></td>
+    <td class="num"><small>${qtyStr(g.qty, g.is_weight)}</small></td>
+    <td class="num">${inDoc.has(String(g.code).trim()) ? qtyStr(inDoc.get(String(g.code).trim()), g.is_weight) : ''}</td></tr>`).join('')
+    || '<tr><td colspan="3" class="empty">Нічого не знайдено</td></tr>';
+  $('#pickMore').textContent = list.length > MAX ? `Показано ${MAX} з ${list.length}` : '';
+}
+$('#pickQ').oninput = renderPick;
+$('#pickQ').onkeydown = e => { if (e.key === 'Enter') { const r = $('#pickRows').querySelectorAll('tr[data-code]'); if (r.length === 1) r[0].click(); } };
+$('#pickRows').onclick = e => { const tr = e.target.closest('tr[data-code]'); if (!tr) return; const g = byCode.get(tr.dataset.code);
+  if (g.is_weight) { $('#pickM').classList.remove('show'); return addLine(g); }
+  addLine(g); renderPick(); $('#pickQ').focus(); };
+$('#dPickBtn').onclick = () => openPick('');
+
+// новий товар (приймання невідомого штрихкоду)
+function nextCode() { const n = goods.map(g => parseInt(g.code, 10)).filter(x => !isNaN(x) && x < 1e9); return String((n.length ? Math.max(...n) : 0) + 1); }
+function openNew(q) {
+  const isBc = /^\d{8,14}$/.test(q);
+  $('#nName').value = isBc ? '' : q; $('#nBarcode').value = isBc ? q : ''; $('#nCode').value = nextCode();
+  $('#nPrice').value = ''; $('#nGroup').value = ''; $('#nWeight').checked = false;
+  $('#newM').classList.add('show'); setTimeout(() => $('#nName').focus(), 30);
+}
+$('#nSave').onclick = () => busy($('#nSave'), async () => {
+  const name = $('#nName').value.trim(), code = $('#nCode').value.trim(), price = parseMoney($('#nPrice').value) ?? 0;
+  if (!name || !code) return toast('Вкажіть назву й код', true);
+  if (Number.isNaN(price)) return toast('Ціна — напр. 49.90', true);
+  if (byCode.has(code)) return toast(`Код ${code} уже має «${byCode.get(code).name}»`, true);
+  const bc = $('#nBarcode').value.trim();
+  if (bc && byBarcode.has(bc)) return toast(`Штрихкод ${bc} уже має «${byBarcode.get(bc).name}»`, true);
+  await rpc('kasa_upsert_goods', { goods: [{ code, name, price, barcodes: bc ? [bc] : [], is_weight: $('#nWeight').checked,
+                                             group_name: $('#nGroup').value.trim() || null, track_stock: true }] });
+  $('#newM').classList.remove('show'); await loadStock();
+  const g = byCode.get(code); if (g) addLine(g);
+  toast(`Створено товар «${name}»`); $('#dScan').focus();
+});
+
+// ════════════════ журнал документів ════════════════
+function resetDocsFilter() { const t = new Date(), f = new Date(t); f.setDate(t.getDate() - 30); $('#jFrom').value = isoDay(f); $('#jTo').value = isoDay(t); }
+let docs = [];
+async function loadDocs() {
+  const k = $('#jKind').value;
+  try { docs = await rpc('kasa_list_documents', { warehouse: wh.id, kinds: k ? [k] : null, date_from: $('#jFrom').value || null,
+    date_to: $('#jTo').value || null, party: $('#jParty').value.trim() || null, lim: 500 }); }
+  catch (e) { toast(e.message, true); return; }
+  $('#jRows').innerHTML = docs.map((d, i) => {
+    const dir = d.kind === 'TRANSFER' ? (d.incoming ? `${esc(d.warehouse)} → <b>${esc(d.to_warehouse)}</b>` : `<b>${esc(d.warehouse)}</b> → ${esc(d.to_warehouse)}`) : esc(d.warehouse);
+    return `<tr class="click" data-i="${i}"><td>${fmtDT(d.created_at)}</td>
+      <td>${KIND[d.kind] || d.kind}${d.doc_no ? ' <small>№' + esc(d.doc_no) + '</small>' : ''}${d.kind === 'TRANSFER' ? ` <span class="tag">${d.incoming ? 'вхідне' : 'вихідне'}</span>` : ''}</td>
+      <td><small>${dir}</small></td><td>${esc(d.party || '')}</td><td class="num">${(d.lines || []).length}</td>
+      <td class="num">${d.total != null ? uah(d.total) : ''}</td><td><small>${esc(d.author)}</small></td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="empty">Документів за цей період немає</td></tr>';
+}
+['#jKind', '#jFrom', '#jTo'].forEach(id => $(id).onchange = loadDocs);
+let jt; $('#jParty').oninput = () => { clearTimeout(jt); jt = setTimeout(loadDocs, 400); };
+$('#jReload').onclick = e => busy(e.target, loadDocs);
+$('#jRows').onclick = e => {
+  const tr = e.target.closest('tr[data-i]'); if (!tr) return; const d = docs[+tr.dataset.i];
+  $('#infoT').textContent = `${KIND[d.kind] || d.kind} · ${fmtDT(d.created_at)}`;
+  const priced = d.kind === 'SALE' || d.kind === 'RETURN';
+  $('#infoB').innerHTML = `<div class="grid4" style="margin-bottom:12px">
+      <div class="stat"><span class="muted">Склад</span><b style="font-size:14px">${esc(d.warehouse)}${d.to_warehouse ? ' → ' + esc(d.to_warehouse) : ''}</b></div>
+      <div class="stat"><span class="muted">${d.kind === 'WRITEOFF' ? 'Причина' : d.kind === 'SUPPLY' ? 'Постачальник' : 'Коментар'}</span><b style="font-size:14px">${esc(d.party || '—')}</b></div>
+      <div class="stat"><span class="muted">№</span><b style="font-size:14px">${esc(d.doc_no || '—')}</b></div>
+      <div class="stat"><span class="muted">Хто провів</span><b style="font-size:14px">${esc(d.author || '—')}</b></div></div>
+    <div style="max-height:50vh;overflow:auto"><table><thead><tr><th>Товар</th><th class="num">${d.kind === 'INVENTORY' ? 'Фактично' : 'Кількість'}</th>
+      <th class="num">${priced ? 'Ціна' : 'Собівартість'}</th><th class="num">Сума</th></tr></thead><tbody>
+    ${(d.lines || []).map(l => { const g = byCode.get(String(l.code).trim()) || {}, w = l.is_weight ?? g.is_weight, pr = priced ? l.price : l.cost;
+      return `<tr><td>${esc(l.name || g.name || '')}<br><small>код ${esc(l.code)}</small></td><td class="num">${qtyStr(l.qty, w)}</td>
+        <td class="num">${pr != null ? uah(pr) : '—'}</td><td class="num">${pr != null ? uah(Math.round(pr * l.qty / 1000)) : '—'}</td></tr>`; }).join('')}
+    </tbody></table></div>${d.total != null ? `<p class="muted" style="margin:10px 0 0">Сума документа: <b>${uah(d.total)} ₴</b></p>` : ''}`;
+  $('#infoM').classList.add('show');
+};
+
+// ════════════════ запуск ════════════════
+sbLoad(); updateCounts();
+if (sb.url && sb.key && sb.tok) start(); else showLogin('');
+</script>
+</body>
+</html>

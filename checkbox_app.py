@@ -34,7 +34,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.8.0.0-alpha2"      # версія каси; тег випуску на GitHub — v + ця версія
+APP_VERSION = "1.8.0.0-alpha3"      # версія каси; тег випуску на GitHub — v + ця версія
 # Репозиторій з випусками для оновлення («власник/назва»). Порожній — оновлення вимкнено.
 GITHUB_REPO = "kowey420/checkbox-crm-kasa"
 
@@ -1293,14 +1293,14 @@ class LocalDB:
         self.set_receipt_shift(receipt)
 
     # --- документи поставки / списання ---
-    def add_stock_doc(self, kind, supplier, doc_no, lines, total_cost):
+    def add_stock_doc(self, kind, supplier, doc_no, lines, total_cost, cloud=True):
         at = datetime.now()
         with self.con:
             cur = self.con.execute(
                 "INSERT INTO stock_docs (kind, created_at, supplier, doc_no, lines, positions, total_cost, status) "
                 "VALUES (?,?,?,?,?,?,?,'LOCAL')", (kind, at.isoformat(timespec="seconds"), supplier, doc_no,
                                                    json.dumps(lines, ensure_ascii=False), len(lines), total_cost))
-        if self.cloud_on():
+        if cloud and self.cloud_on():           # документ зі складу (хмари) назад у хмару не шлемо
             did = self.cloud_doc_id("stockdoc", cur.lastrowid)
             self.cloud_enqueue("doc", did, {
                 "id": did, "kind": "SUPPLY" if kind == "IN" else "WRITEOFF", "party": supplier, "doc_no": doc_no,

@@ -1,5 +1,5 @@
 -- ============================================================================
---  Хмарна база каси (Supabase / PostgreSQL) — схема v1
+--  Хмарна база каси (Supabase / PostgreSQL) — схема v2 (v2: функції складу, вхідні документи каси)
 --  Виконати один раз: Supabase → SQL Editor → New query → вставити весь файл → Run.
 --  Повторний запуск безпечний (CREATE … IF NOT EXISTS / OR REPLACE).
 --
@@ -169,7 +169,7 @@ declare p kasa_profiles; w kasa_warehouses;
 begin
   p := kasa_require(array['admin', 'cashier', 'storekeeper', 'shop']);
   select * into w from kasa_warehouses where id = p.warehouse_id;
-  return jsonb_build_object('user_id', p.user_id, 'role', p.role, 'name', p.name, 'schema', 1, 'server_time', now(),
+  return jsonb_build_object('user_id', p.user_id, 'role', p.role, 'name', p.name, 'schema', 2, 'server_time', now(),
     'warehouse', case when w.id is null then null else jsonb_build_object('id', w.id, 'name', w.name, 'kind', w.kind,
                                                                            'fiscal_number', w.fiscal_number) end,
     'warehouses', (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'kind', kind) order by name), '[]')
@@ -311,6 +311,116 @@ begin
               from kasa_stock s join kasa_goods g on g.id = s.good_id
               where s.warehouse_id = wh and (since is null or s.updated_at > since)));
 end $$;
+
+-- ============================================================================
+--  v2: клієнт складу й вхідні документи каси
+-- ============================================================================
+alter table kasa_documents add column if not exists seq bigserial;   -- порядок проведення (для догрузки каси)
+create index if not exists kasa_documents_seq on kasa_documents(seq);
+
+-- чи може користувач бачити склад: адмін і склад — усі, каса — свою точку
+create or replace function kasa_can_see(p kasa_profiles, wh uuid) returns boolean
+language sql immutable as $$
+  select p.role in ('admin', 'storekeeper') or (p.role = 'cashier' and wh = p.warehouse_id)
+$$;
+
+-- залишки складу: усі товари (і ті, яких там немає — qty 0), а також сума по всіх складах
+create or replace function kasa_list_stock(warehouse uuid default null) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare p kasa_profiles; wh uuid;
+begin
+  p := kasa_require(array['admin', 'cashier', 'storekeeper']);
+  wh := coalesce(warehouse, p.warehouse_id);
+  if not kasa_can_see(p, wh) then raise exception 'Немає доступу до цього складу' using errcode = '42501'; end if;
+  return (select coalesce(jsonb_agg(jsonb_build_object(
+      'id', g.id, 'code', g.code, 'name', g.name, 'barcodes', g.barcodes, 'is_weight', g.is_weight, 'price', g.price,
+      'cost', g.cost, 'supplier', g.supplier, 'group_name', g.group_name, 'track_stock', g.track_stock,
+      'uktzed', g.uktzed, 'tax_codes', g.tax_codes, 'updated_at', g.updated_at,
+      'qty', coalesce(s.qty, 0), 'total_qty', coalesce(t.qty, 0)) order by g.name), '[]')
+    from kasa_goods g
+    left join kasa_stock s on s.good_id = g.id and s.warehouse_id = wh
+    left join (select good_id, sum(qty) as qty from kasa_stock group by good_id) t on t.good_id = g.id
+    where not g.deleted);
+end $$;
+
+-- журнал документів складу (і тих, де він — склад призначення)
+create or replace function kasa_list_documents(warehouse uuid default null, kinds text[] default null,
+                                               date_from date default null, date_to date default null,
+                                               party text default null, lim int default 300) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare p kasa_profiles; wh uuid;
+begin
+  p := kasa_require(array['admin', 'cashier', 'storekeeper']);
+  wh := coalesce(warehouse, p.warehouse_id);
+  if not kasa_can_see(p, wh) then raise exception 'Немає доступу до цього складу' using errcode = '42501'; end if;
+  return (select coalesce(jsonb_agg(x order by x->>'created_at' desc), '[]') from (
+    select jsonb_build_object('id', d.id, 'seq', d.seq, 'kind', d.kind, 'status', d.status, 'party', d.party,
+             'doc_no', d.doc_no, 'external_id', d.external_id, 'total', d.total, 'lines', d.lines,
+             'created_at', d.created_at, 'posted_at', d.posted_at,
+             'warehouse_id', d.warehouse_id, 'warehouse', w.name, 'to_warehouse_id', d.to_warehouse_id, 'to_warehouse', tw.name,
+             'author', coalesce(pr.name, ''), 'incoming', d.to_warehouse_id = wh) as x
+    from kasa_documents d
+    join kasa_warehouses w on w.id = d.warehouse_id
+    left join kasa_warehouses tw on tw.id = d.to_warehouse_id
+    left join kasa_profiles pr on pr.user_id = d.author
+    where (d.warehouse_id = wh or d.to_warehouse_id = wh)
+      and (kinds is null or d.kind = any(kinds))
+      and (date_from is null or d.created_at >= date_from)
+      and (date_to is null or d.created_at < date_to + 1)
+      and (kasa_list_documents.party is null or kasa_list_documents.party = ''
+           or d.party ilike '%' || kasa_list_documents.party || '%')
+    order by d.created_at desc limit greatest(1, least(coalesce(lim, 300), 2000))) q);
+end $$;
+
+-- рух товару по складу
+create or replace function kasa_good_history(code text, warehouse uuid default null, lim int default 200) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare p kasa_profiles; wh uuid; gid uuid;
+begin
+  p := kasa_require(array['admin', 'cashier', 'storekeeper']);
+  wh := coalesce(warehouse, p.warehouse_id);
+  if not kasa_can_see(p, wh) then raise exception 'Немає доступу до цього складу' using errcode = '42501'; end if;
+  select id into gid from kasa_goods g where g.code = trim(kasa_good_history.code);
+  return (select coalesce(jsonb_agg(jsonb_build_object('created_at', m.created_at, 'qty', m.qty, 'cost', m.cost,
+             'price', m.price, 'kind', d.kind, 'party', d.party, 'doc_no', d.doc_no, 'document_id', d.id,
+             'author', coalesce(pr.name, '')) order by m.created_at desc, m.id desc), '[]')
+    from (select * from kasa_movements where good_id = gid and warehouse_id = wh
+          order by created_at desc, id desc limit greatest(1, least(coalesce(lim, 200), 2000))) m
+    join kasa_documents d on d.id = m.document_id
+    left join kasa_profiles pr on pr.user_id = d.author);
+end $$;
+
+-- вхідні для каси: документи інших користувачів (склад, адмін), що змінили залишок її точки — після seq
+create or replace function kasa_inbox(after bigint default 0, lim int default 100) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare p kasa_profiles;
+begin
+  p := kasa_require(array['cashier', 'admin', 'storekeeper']);
+  if p.warehouse_id is null then return '[]'; end if;
+  return (select coalesce(jsonb_agg(x order by (x->>'seq')::bigint), '[]') from (
+    select jsonb_build_object('seq', d.seq, 'id', d.id, 'kind', d.kind, 'party', d.party, 'doc_no', d.doc_no,
+             'created_at', d.created_at, 'warehouse', w.name, 'to_warehouse', tw.name, 'author', coalesce(pr.name, ''),
+             'lines', (select jsonb_agg(jsonb_build_object('code', g.code, 'name', g.name, 'is_weight', g.is_weight,
+                                                           'qty', m.qty, 'cost', m.cost) order by g.name)
+                       from kasa_movements m join kasa_goods g on g.id = m.good_id
+                       where m.document_id = d.id and m.warehouse_id = p.warehouse_id)) as x
+    from kasa_documents d
+    join kasa_warehouses w on w.id = d.warehouse_id
+    left join kasa_warehouses tw on tw.id = d.to_warehouse_id
+    left join kasa_profiles pr on pr.user_id = d.author
+    where d.seq > coalesce(after, 0) and d.author is distinct from p.user_id and d.status = 'posted'
+      and exists (select 1 from kasa_movements m where m.document_id = d.id and m.warehouse_id = p.warehouse_id)
+    order by d.seq limit greatest(1, least(coalesce(lim, 100), 500))) q);
+end $$;
+
+revoke all on function kasa_list_stock(uuid) from public, anon;
+revoke all on function kasa_list_documents(uuid, text[], date, date, text, int) from public, anon;
+revoke all on function kasa_good_history(text, uuid, int) from public, anon;
+revoke all on function kasa_inbox(bigint, int) from public, anon;
+grant execute on function kasa_list_stock(uuid) to authenticated;
+grant execute on function kasa_list_documents(uuid, text[], date, date, text, int) to authenticated;
+grant execute on function kasa_good_history(text, uuid, int) to authenticated;
+grant execute on function kasa_inbox(bigint, int) to authenticated;
 
 -- доступ до функцій: лише вхід користувача (не анонімний ключ)
 revoke all on function kasa_whoami() from public, anon;
