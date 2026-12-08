@@ -32,7 +32,13 @@ from urllib.parse import parse_qs, urlparse
 
 
 import goods_csv
-import kasa_cloud
+try:
+    import kasa_cloud
+except ImportError as _missing:
+    # Каси .py / Каса.app до 1.8.0.2 при оновленні копіювали не всі файли — докачати модулі саме цієї версії
+    import kasa_update
+    kasa_update.heal_missing(str(_missing))
+    import kasa_cloud
 import kasa_update
 from checkbox_app import (APP_VERSION, GITHUB_REPO, vat_first, AUTH_MODES, DATA_DIR, LOG_PATH,
                           BASE_DIR, PROFILE, GROUP_SEP, profile_dir, load_accounts, save_accounts, profile_env, password_hash, log, setup_logging, net, CONFIG_PATH, DEFAULT_CLIENT_NAME, DEFAULT_CLIENT_VERSION,
