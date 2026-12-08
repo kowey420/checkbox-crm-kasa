@@ -2,7 +2,8 @@
 Оновлення каси з випусків GitHub.
 
 Випуск (GitHub Release з тегом vX.Y.Z) збирає GitHub Actions (.github/workflows/release.yml):
-  • Kasa.exe        — для зібраної версії Windows;
+  • Kasa-win.zip    — зібрана версія Windows папкою (Kasa.exe + _internal), з 1.8.0.0;
+  • Kasa.exe        — та сама версія одним файлом: для кас до 1.8.0.0, що оновлюються саме ним;
   • kasa-py.zip     — .py-файли: для запуску через Python і для Каса.app на Mac;
   • Kasa-mac.zip    — повна збірка для Mac (для нових встановлень);
   • SHA256SUMS.txt  — контрольні суми; файл без правильної суми не встановлюється.
@@ -17,6 +18,7 @@ import http.client
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -27,10 +29,12 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from checkbox_app import APP_DIR, APP_VERSION, DATA_DIR, GITHUB_REPO, log, net
+from checkbox_app import APP_DIR, APP_VERSION, DATA_DIR, GITHUB_REPO, log, net, profile_env
 
 API = os.environ.get("CHECKBOX_UPDATE_API", "https://api.github.com").rstrip("/")
 PY_ASSET, EXE_ASSET, SUMS_ASSET = "kasa-py.zip", "Kasa.exe", "SHA256SUMS.txt"
+DIR_ASSET = "Kasa-win.zip"
+ASSETS = {"exe": EXE_ASSET, "dir": DIR_ASSET, "py": PY_ASSET}
 PY_FILES = ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py")
 EXTRA_FILES = ("kasa.ico", "config.example.json", "Запустити касу.bat", "Запустити касу.command")
 CHECK_TTL = 6 * 3600          # як часто звертатися до GitHub (обмеження — 60 запитів на годину з однієї адреси)
@@ -53,10 +57,24 @@ def parse_version(v):
     return tuple(nums + [0] * (4 - len(nums))) + pre
 
 
+def onedir():
+    """Kasa.exe зібрано папкою (PyInstaller onedir: поруч лежить _internal), а не одним файлом."""
+    mei = getattr(sys, "_MEIPASS", None)
+    if not (getattr(sys, "frozen", False) and mei):
+        return False
+    return (os.path.normcase(os.path.dirname(os.path.abspath(mei)))
+            == os.path.normcase(os.path.dirname(os.path.abspath(sys.executable))))
+
+
 def install_kind():
-    """exe — зібраний Kasa.exe; py — запуск .py (зокрема всередині Каса.app); None — оновлення недоступне."""
+    """
+    dir — Kasa.exe з папкою _internal; exe — Kasa.exe одним файлом; py — запуск .py (зокрема всередині
+    Каса.app); None — оновлення недоступне.
+    """
     if getattr(sys, "frozen", False):
-        return "exe" if os.name == "nt" else None
+        if os.name != "nt":
+            return None
+        return "dir" if onedir() else "exe"
     return "py"
 
 
@@ -254,7 +272,7 @@ def _newest_any():
 def _info(rel, kind):
     latest = str(rel.get("tag_name") or "").lstrip("vV")
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets") or []}
-    need = EXE_ASSET if kind == "exe" else PY_ASSET
+    need = ASSETS.get(kind)
     return latest, assets, bool(kind and need in assets and SUMS_ASSET in assets and not install_problem())
 
 
@@ -272,7 +290,7 @@ def check(force=False):
     latest = str(rel.get("tag_name") or "").lstrip("vV")
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets") or []}
     kind = install_kind()
-    need = EXE_ASSET if kind == "exe" else PY_ASSET
+    need = ASSETS.get(kind)
     newer = parse_version(latest) > parse_version(APP_VERSION)
     data = {
         "enabled": True, "current": APP_VERSION, "latest": latest, "kind": kind,
@@ -374,7 +392,7 @@ def _install_py(data):
     return backup
 
 
-_pending_swap = None        # (Kasa.new.exe, Kasa.exe): замінити після виходу каси
+_pending_swap = None        # ("exe", Kasa.new.exe, Kasa.exe) або ("dir", папка _update): замінити після виходу каси
 
 
 def _exe_paths():
@@ -398,9 +416,58 @@ def _install_exe(data):
         os.replace(tmp, new)
     except OSError as e:
         raise UpdateError(f"Немає прав на запис у папку каси ({exe.parent}): {e}")
-    _pending_swap = (new, exe)
+    _pending_swap = ("exe", new, exe)
     log.info("Нову версію збережено як %s; Kasa.exe буде замінено після виходу каси", new.name)
     return new
+
+
+def _stage_dir():
+    return Path(sys.executable).parent / "_update"
+
+
+def _install_dir(data):
+    """
+    Збірка папкою: розпакувати Kasa-win.zip у <папка каси>/_update. Запущені Kasa.exe і _internal
+    не чіпаємо: після виходу каси помічник переставляє _internal і Kasa.exe (з відкатом, якщо не вийшло).
+    Архів може мати Kasa.exe у корені або в одній вкладеній папці.
+    """
+    global _pending_swap
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise UpdateError(f"{DIR_ASSET} пошкоджено")
+    names = [n for n in z.namelist() if not n.endswith("/")]
+    tops = sorted((n for n in names if n.lower().endswith("kasa.exe") and n.count("/") <= 1
+                   and n.rsplit("/", 1)[-1].lower() == "kasa.exe"), key=len)
+    if not tops:
+        raise UpdateError(f"У {DIR_ASSET} немає Kasa.exe")
+    prefix = tops[0][:-len("Kasa.exe")]
+    if not any(n.startswith(prefix + "_internal/") for n in names):
+        raise UpdateError(f"У {DIR_ASSET} немає папки _internal")
+    if z.read(tops[0])[:2] != b"MZ":
+        raise UpdateError(f"Kasa.exe у {DIR_ASSET} — не програма Windows")
+    stage = _stage_dir()
+    base = os.path.normcase(os.path.abspath(stage)) + os.sep
+    try:
+        shutil.rmtree(stage, ignore_errors=True)
+        for n in names:
+            if not n.startswith(prefix):
+                continue
+            dest = stage / n[len(prefix):]
+            if not os.path.normcase(os.path.abspath(dest)).startswith(base):
+                raise UpdateError(f"У {DIR_ASSET} недозволений шлях: {n}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(n) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+    except OSError as e:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise UpdateError(f"Немає прав на запис у папку каси ({stage.parent}): {e}")
+    except UpdateError:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    _pending_swap = ("dir", stage)
+    log.info("Нову версію розпаковано в %s; Kasa.exe і _internal буде замінено після виходу каси", stage)
+    return stage
 
 
 def _swap_now():
@@ -408,7 +475,12 @@ def _swap_now():
     global _pending_swap
     if not _pending_swap:
         return
-    new, exe = _pending_swap
+    if _pending_swap[0] == "dir":
+        # _internal запущеної каси не перейменувати (DLL зайняті): без помічника нова версія не встановиться
+        log.error("Не вдалося запустити помічника оновлення — нова версія лишилась у %s", _pending_swap[1])
+        _pending_swap = None
+        return
+    _, new, exe = _pending_swap
     old = exe.with_name(exe.stem + ".old.exe")
     if old.exists():
         try:
@@ -432,10 +504,10 @@ def install(target="stable"):
     info = full if target == "stable" else (full.get("alpha") if target == "alpha" else full.get("stable_back")) or {}
     if not info.get("available"):
         raise UpdateError(info.get("problem") or info.get("error") or "Оновлень немає")
-    name = EXE_ASSET if kind == "exe" else PY_ASSET
+    name = ASSETS[kind]
     log.info("Оновлення до %s (%s)…", info["latest"], name)
     data = _download_verified(info["_assets"], name)
-    (_install_exe if kind == "exe" else _install_py)(data)
+    {"exe": _install_exe, "dir": _install_dir, "py": _install_py}[kind](data)
     return info["latest"]
 
 
@@ -477,7 +549,7 @@ def _powershell():
     return ps if os.path.isfile(ps) else "powershell.exe"
 
 
-def _spawn_via_wmi(pids, relaunch):
+def _spawn_via_wmi(pids, envs, swap=None):
     """
     Запустити помічника, який НЕ є дочірнім процесом каси: його створює служба WMI Windows.
     Будь-який живий дочірній процес у момент виходу (нова Kasa.exe, PowerShell…) заважав
@@ -486,20 +558,41 @@ def _spawn_via_wmi(pids, relaunch):
     Помічник чекає, поки стара копія і її завантажувач завершаться, і запускає нову Kasa.exe
     з чистим середовищем (без жодних змінних PyInstaller).
     """
-    envs = {"CHECKBOX_NO_BROWSER": "1", "CHECKBOX_RESTARTED": "1", "CHECKBOX_CLEAN_SPAWN": "1"}
-    if relaunch:
-        envs["CHECKBOX_RELAUNCHED"] = "1"
     exe, new, old = _exe_paths()
-    swap = bool(_pending_swap)
+    mode = (_pending_swap[0] if _pending_swap else None) if swap is None else ("exe" if swap else None)
     hlog = DATA_DIR / "logs" / "update-helper.log"
     inner = r"""
 $log = @LOG@
 function L($m) { try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + '  ' + $m) -Encoding UTF8 } catch {} }
 L ('---- помічник оновлення: чекаю завершення PID @PIDS@')
-Wait-Process -Id @PIDS@ -Timeout 120 -ErrorAction SilentlyContinue
+if ('@PIDS@') { Wait-Process -Id @PIDS@ -Timeout 120 -ErrorAction SilentlyContinue }
 L 'стара копія завершилась'
 Start-Sleep -Milliseconds 500
 $exe = @EXE@; $new = @NEW@; $old = @OLD@
+$int = Join-Path @DIR@ '_internal'; $stage = @STAGE@
+if (@DIRSWAP@ -and (Test-Path -LiteralPath (Join-Path $stage '_internal')) -and (Test-Path -LiteralPath (Join-Path $stage 'Kasa.exe'))) {
+  $ok = $false
+  for ($i = 1; $i -le 40 -and -not $ok; $i++) {
+    $t = [DateTime]::Now.Ticks; $oi = $int + '.old-' + $t; $oe = $old.Substring(0, $old.Length - 4) + '-' + $t + '.exe'
+    try {
+      [IO.Directory]::Move($int, $oi)
+      try {
+        [IO.File]::Move($exe, $oe)
+        try {
+          [IO.Directory]::Move((Join-Path $stage '_internal'), $int)
+          try { [IO.File]::Move((Join-Path $stage 'Kasa.exe'), $exe) }
+          catch { try { [IO.Directory]::Move($int, (Join-Path $stage '_internal')) } catch {}; throw }
+        } catch { try { [IO.File]::Move($oe, $exe) } catch {}; throw }
+      } catch { try { [IO.Directory]::Move($oi, $int) } catch {}; throw }
+      $ok = $true; L ('Kasa.exe і _internal замінено новою версією; попередня — ' + (Split-Path $oi -Leaf))
+    } catch { L ('спроба ' + $i + ' замінити папку каси: ' + $_.Exception.Message); Start-Sleep -Milliseconds 500 }
+  }
+  if ($ok) {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $oi -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $oe -Force -ErrorAction SilentlyContinue
+  } else { L 'не вдалося замінити папку каси — запускаю попередню версію' }
+}
 if (@SWAP@ -and (Test-Path -LiteralPath $new)) {
   $ok = $false
   for ($i = 1; $i -le 40 -and -not $ok; $i++) {
@@ -521,8 +614,9 @@ try { Start-Process -FilePath $exe -WorkingDirectory @DIR@ -ErrorAction Stop; L 
 catch { L ('не вдалося запустити касу: ' + $_.Exception.Message) }
 """
     for k, v in (("@LOG@", _ps_quote(hlog)), ("@PIDS@", ",".join(map(str, pids))), ("@EXE@", _ps_quote(exe)),
-                 ("@NEW@", _ps_quote(new)), ("@OLD@", _ps_quote(old)), ("@SWAP@", "$true" if swap else "$false"),
-                 ("@DIR@", _ps_quote(APP_DIR))):
+                 ("@NEW@", _ps_quote(new)), ("@OLD@", _ps_quote(old)),
+                 ("@SWAP@", "$true" if mode == "exe" else "$false"), ("@DIRSWAP@", "$true" if mode == "dir" else "$false"),
+                 ("@STAGE@", _ps_quote(_stage_dir())), ("@DIR@", _ps_quote(APP_DIR))):
         inner = inner.replace(k, v)
     cmd = f'"{_powershell()}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {_ps_encoded(inner)}'
     outer = ("$si = ([wmiclass]'root\\cimv2:Win32_ProcessStartup').CreateInstance(); $si.ShowWindow = 0; "
@@ -539,14 +633,17 @@ catch { L ('не вдалося запустити касу: ' + $_.Exception.Me
     return m.group(2)
 
 
-def spawn_restarted(relaunch=False):
+def spawn_restarted(relaunch=False, extra_env=None):
     """
     Запустити нову копію каси (після того, як стара звільнила порт).
     Kasa.exe на Windows — через помічника від WMI (див. _spawn_via_wmi); не вдалося — напряму, як раніше.
+    extra_env — змінні для нової копії (профіль, порт), поверх профілю поточної.
     """
     env = _clean_env()
     if relaunch:
         env["CHECKBOX_RELAUNCHED"] = "1"
+    keep = dict(profile_env(), **(extra_env or {}))
+    env.update(keep)
     frozen = getattr(sys, "frozen", False)
     if os.name == "nt" and frozen:
         try:
@@ -557,12 +654,15 @@ def spawn_restarted(relaunch=False):
         pids = [os.getpid()]
         try:
             ppid = os.getppid()          # завантажувач onefile — саме він видаляє _MEI…
-            if ppid and ppid != os.getpid():
+            if ppid and ppid != os.getpid() and not onedir():    # у збірки папкою батько — провідник тощо
                 pids.append(ppid)
         except (AttributeError, OSError):
             pass
         try:
-            hp = _spawn_via_wmi(pids, relaunch)
+            envs = {"CHECKBOX_NO_BROWSER": "1", "CHECKBOX_RESTARTED": "1", "CHECKBOX_CLEAN_SPAWN": "1", **keep}
+            if relaunch:
+                envs["CHECKBOX_RELAUNCHED"] = "1"
+            hp = _spawn_via_wmi(pids, envs)
             log.info("Каса перезапускається після оновлення: помічник PID %s (від WMI) запустить нову копію "
                      "після виходу PID %s", hp, ", ".join(map(str, pids)))
             return
@@ -581,6 +681,30 @@ def spawn_restarted(relaunch=False):
         kw["start_new_session"] = True
     subprocess.Popen(restart_command(), **kw)
     log.info("Каса перезапускається після оновлення")
+
+
+def spawn_profile(slug):
+    """Запустити ще одну копію каси поруч (інший профіль, свій порт); вона сама відкриє браузер."""
+    env = _clean_env()
+    for k in ("CHECKBOX_NO_BROWSER", "CHECKBOX_RESTARTED", "CHECKBOX_PORT"):
+        if not (k == "CHECKBOX_NO_BROWSER" and os.environ.get("CHECKBOX_KEEP_NO_BROWSER") == "1"):   # тести
+            env.pop(k, None)
+    env.update(profile_env(slug))
+    frozen = getattr(sys, "frozen", False)
+    if os.name == "nt" and frozen:
+        try:
+            hp = _spawn_via_wmi([], dict(profile_env(slug), CHECKBOX_CLEAN_SPAWN="1"), swap=False)
+            log.info("Запускаю касу профілю «%s» поруч: помічник PID %s", slug or "основний", hp)
+            return
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("Запуск через WMI не вдався (%s) — запускаю напряму", e)
+    kw = {"env": env, "cwd": str(APP_DIR), "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000200 | (0x00000008 if frozen else 0x00000010)
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen(restart_command(), **kw)
+    log.info("Запускаю касу профілю «%s» поруч", slug or "основний")
 
 
 def _mei_age():
@@ -602,7 +726,7 @@ def relaunch_if_inherited():
     Таку копію (папка створена давно, а не щойно нами) перезапускаємо «начисто» — один раз.
     """
     os.environ.pop("CHECKBOX_CLEAN_SPAWN", None)
-    if not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False) or onedir():      # збірка папкою тимчасових папок не має
         return
     mei, age = _mei_age()
     if os.environ.get("CHECKBOX_RESTARTED") != "1" or os.environ.get("CHECKBOX_RELAUNCHED") == "1":
@@ -619,6 +743,9 @@ _PYI_ENV_AT_START = sorted(k for k in os.environ if k.upper().startswith(("_PYI_
 def log_temp_state():
     """У журнал: власна тимчасова папка Kasa.exe, її вік і змінні PyInstaller на старті."""
     if not getattr(sys, "frozen", False):
+        return
+    if onedir():
+        log.info("Збірка папкою: %s", Path(sys.executable).parent)
         return
     mei, age = _mei_age()
     log.info("Тимчасова папка: %s (створена %s тому); змінні PyInstaller: %s", mei,
@@ -670,7 +797,7 @@ def skip_bootloader_cleanup():
     (при звичайному «Вийти» — ні). Папку за 20 с прибирає нова копія (cleanup_old_temp) — без помилок.
     Батьківський процес закриваємо, лише якщо це справді наш Kasa.exe.
     """
-    if os.name != "nt" or not getattr(sys, "frozen", False) or not getattr(sys, "_MEIPASS", None):
+    if os.name != "nt" or not getattr(sys, "frozen", False) or not getattr(sys, "_MEIPASS", None) or onedir():
         return
     try:
         import ctypes
@@ -725,3 +852,10 @@ def cleanup_after_update():
                 stale.unlink()
             except OSError:
                 pass
+        if onedir():
+            for old in exe.parent.glob("_internal.old-*"):
+                shutil.rmtree(old, ignore_errors=True)
+            stage = _stage_dir()
+            if stage.exists():           # помічник не зміг замінити папку — деталі в update-helper.log
+                log.warning("Знайдено незастосоване оновлення %s — видаляю (подробиці в update-helper.log)", stage.name)
+                shutil.rmtree(stage, ignore_errors=True)

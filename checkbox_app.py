@@ -34,11 +34,12 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.8.0.0-alpha4"      # версія каси; тег випуску на GitHub — v + ця версія
+APP_VERSION = "1.8.0.0-alpha5"      # версія каси; тег випуску на GitHub — v + ця версія
 # Репозиторій з випусками для оновлення («власник/назва»). Порожній — оновлення вимкнено.
 GITHUB_REPO = "kowey420/checkbox-crm-kasa"
 
 APP_DIR = Path(__file__).resolve().parent
+GROUP_SEP = " › "      # роздільник шляху групи в онлайн-базі: «Напої › Соки › Яблучні»
 
 
 def _default_data_dir():
@@ -60,8 +61,68 @@ def _default_data_dir():
     return APP_DIR
 
 
-DATA_DIR = _default_data_dir()
+# Кілька акаунтів (профілів) на одному ПК: основна папка — BASE_DIR; кожен інший акаунт
+# (вхід за поштою й паролем онлайн-бази) має свою папку BASE_DIR/profiles/<slug> зі своїм config.json,
+# базою й токенами. Профіль: змінна CHECKBOX_PROFILE (так запускаємо другу касу поруч чи після
+# «Змінити користувача»), інакше — «current» з accounts.json. Порожній slug — основна папка.
+BASE_DIR = _default_data_dir()
+BASE_DIR.mkdir(parents=True, exist_ok=True)
+ACCOUNTS_PATH = BASE_DIR / "accounts.json"
+
+
+def load_accounts():
+    try:
+        d = json.loads(ACCOUNTS_PATH.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            d.setdefault("current", "")
+            d.setdefault("accounts", {})
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"current": "", "accounts": {}}
+
+
+def save_accounts(d):
+    tmp = ACCOUNTS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(ACCOUNTS_PATH)
+
+
+def _safe_slug(s):
+    s = re.sub(r"[^a-z0-9_-]+", "-", str(s or "").lower()).strip("-")
+    return s[:40]
+
+
+def profile_dir(slug):
+    return BASE_DIR / "profiles" / slug if slug else BASE_DIR
+
+
+def _pick_profile():
+    env = os.environ.get("CHECKBOX_PROFILE")
+    if env is not None:
+        return _safe_slug(env)
+    slug = _safe_slug(load_accounts().get("current"))
+    return slug if slug and profile_dir(slug).is_dir() else ""
+
+
+PROFILE = _pick_profile()
+DATA_DIR = profile_dir(PROFILE)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def profile_env(slug=None):
+    """Змінні середовища, з якими нова копія каси відкриє той самий (або вказаний) профіль."""
+    # «-» — основна папка (порожню змінну PowerShell не передасть: вона її видаляє)
+    env = {"CHECKBOX_PROFILE": (PROFILE if slug is None else slug) or "-"}
+    if os.environ.get("CHECKBOX_DATA_DIR"):
+        env["CHECKBOX_DATA_DIR"] = str(BASE_DIR)
+    return env
+
+
+def password_hash(password, salt=None):
+    salt = salt or uuid.uuid4().hex
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), 200_000).hex()
+    return salt, h
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = DATA_DIR / "checkbox.db"
 LOG_DIR = DATA_DIR / "logs"
@@ -1185,6 +1246,37 @@ class LocalDB:
                 "VALUES (?,?,?,?,NULL,?)", (key, action, json.dumps(data, ensure_ascii=False), original, now))
             self._overlay_one(key, action, data)
 
+    def save_local_good(self, good, existing=None):
+        """
+        Режими «Локальна база» й «Онлайн-база»: товар живе лише в касі (і хмарі) — пишемо одразу в goods,
+        без черги правок для Checkbox. stock — новий залишок (тисячні), None — не змінювати.
+        """
+        f = (good.get("name"), str(good.get("code") or "").strip(), good.get("barcode") or None, int(good.get("price") or 0),
+             int(bool(good.get("is_weight"))), good.get("uktzed") or None, json.dumps(good.get("tax_codes") or []))
+        stock = good.get("stock")
+        with self.con:
+            if existing is None:
+                gid = good.get("id") or ("g-" + uuid.uuid4().hex)
+                self.con.execute(
+                    "INSERT OR REPLACE INTO goods (id, name, code, barcode, price, is_weight, uktzed, tax_codes, count, "
+                    "group_id, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (gid,) + f + (stock if stock is not None else (None if good.get("track_stock") is False else 0),
+                                  good.get("group_id"), datetime.now().isoformat(timespec="seconds")))
+            else:
+                gid = existing["id"]
+                self.con.execute(
+                    "UPDATE goods SET name=?, code=?, barcode=?, price=?, is_weight=?, uktzed=?, tax_codes=?, "
+                    "count=COALESCE(?, count), pending=NULL WHERE id=?", f + (stock, gid))
+                if "group_id" in good:
+                    self.con.execute("UPDATE goods SET group_id=? WHERE id=?", (good["group_id"], gid))
+        return gid
+
+    def drop_pending_queue(self):
+        """Перехід з режиму Checkbox: черга правок для Checkbox більше не потрібна (правки вже в goods)."""
+        with self.con:
+            self.con.execute("DELETE FROM goods_pending")
+            self.con.execute("UPDATE goods SET pending=NULL WHERE pending IS NOT NULL")
+
     def pending(self):
         return [dict(r, data=json.loads(r["data"])) for r in
                 self.con.execute("SELECT * FROM goods_pending ORDER BY updated_at").fetchall()]
@@ -1263,7 +1355,7 @@ class LocalDB:
                              (qty, good_id))
 
     def add_sale(self, receipt, payment_type, items, payment_label=None, payment_details=None,
-                 receipt_type="SELL", related_id=None, total=None):
+                 receipt_type="SELL", related_id=None, total=None, doc_meta=None):
         self._add_sale(receipt, payment_type, items, payment_label, payment_details, receipt_type, related_id, total)
         kind = {"SELL": "SALE", "RETURN": "RETURN"}.get(receipt_type)
         lines = [{"code": i.get("code"), "name": i.get("name"), "qty": i.get("qty"), "price": i.get("price")}
@@ -1274,7 +1366,7 @@ class LocalDB:
                 "id": did, "kind": kind, "external_id": receipt["id"], "doc_no": receipt.get("fiscal_code"),
                 "total": total if total is not None else receipt.get("total_sum"),
                 "created_at": receipt.get("created_at") or datetime.now().astimezone().isoformat(timespec="seconds"),
-                "device": self.device_id(), "lines": lines, "meta": {"payment_type": payment_type}})
+                "device": self.device_id(), "lines": lines, "meta": {"payment_type": payment_type, **(doc_meta or {})}})
 
     def _add_sale(self, receipt, payment_type, items, payment_label=None, payment_details=None,
                   receipt_type="SELL", related_id=None, total=None):
@@ -1331,6 +1423,10 @@ class LocalDB:
     def cloud_enqueue(self, kind, oid, payload):
         """Документ — лише раз (OR IGNORE); товар — остання версія (OR REPLACE за кодом)."""
         verb = "INSERT OR REPLACE" if kind == "goods" else "INSERT OR IGNORE"
+        wh = self.meta("cloud_initial_wh")
+        if kind == "doc" and wh and not payload.get("warehouse_id"):
+            # точка, на якій документ створено: якщо касу переведуть на іншу, поки він у черзі, — він піде сюди
+            payload = dict(payload, warehouse_id=wh)
         with self.con:
             self.con.execute(f"{verb} INTO cloud_outbox (id, kind, payload, created_at) VALUES (?,?,?,?)",
                              (oid, kind, json.dumps(payload, ensure_ascii=False), datetime.now().isoformat(timespec="seconds")))
@@ -1365,7 +1461,8 @@ class LocalDB:
 
     def all_goods_for_cloud(self):
         ex = self.extras()
-        groups = {r["id"]: r["name"] for r in self.con.execute("SELECT id, name FROM goods_groups")}
+        # у хмару — повний шлях групи («Напої › Соки»), щоб інші каси відтворили дерево груп
+        groups = {g["id"]: GROUP_SEP.join(g["path"]) for g in self.groups()}
         out = []
         for r in self.con.execute("SELECT * FROM goods"):
             g = dict(r)

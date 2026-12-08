@@ -63,6 +63,8 @@
   .x { border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 4px 8px; border-radius: 6px; }
   .x:hover { background: var(--hover); color: var(--bad); }
   table { width: 100%; border-collapse: collapse; }
+  th.sortable { cursor: pointer; user-select: none; } th.sortable:hover { color: var(--text); }
+  th.sortable[data-dir]:not([data-dir=""])::after { content: ' ' attr(data-dir); }
   th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 700; padding: 8px 10px; border-bottom: 1px solid var(--line); }
   td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   .num { text-align: right; white-space: nowrap; }
@@ -141,6 +143,7 @@
       <button data-p="doc" data-k="TRANSFER">🔁 Переміщення <span class="n" id="nTRANSFER"></span></button>
       <button data-p="doc" data-k="INVENTORY">📋 Інвентаризація <span class="n" id="nINVENTORY"></span></button>
       <button data-p="docs">🗂 Документи</button>
+      <button data-p="admin" id="navAdmin" style="display:none">🏬 Склади й каси</button>
     </nav>
     <section>
       <!-- залишки -->
@@ -203,6 +206,25 @@
             <th class="num">Сума</th><th>Хто</th></tr></thead>
           <tbody id="jRows"></tbody></table></div>
       </div>
+
+      <!-- склади й каси -->
+      <div class="pane" id="p-admin">
+        <div class="card">
+          <div class="row between"><h2 style="margin:0">Склади й точки</h2>
+            <span class="row"><button class="btn sec small" id="aReload">⟳ Оновити</button><button class="btn small" id="aNewWh">＋ Додати склад</button></span></div>
+          <div class="tbl" style="margin-top:12px"><table>
+            <thead><tr><th>Назва</th><th>Тип</th><th>Фіскальний номер</th><th class="num">Користувачів</th><th class="num">Позицій із залишком</th><th></th></tr></thead>
+            <tbody id="aWhRows"></tbody></table></div>
+        </div>
+        <div class="card" style="margin-top:18px">
+          <div class="row between"><h2 style="margin:0">Каси й користувачі</h2></div>
+          <p class="muted" style="margin:6px 0 0;font-size:13px">Нового користувача (email і пароль для каси) створюють у Supabase →
+            Authentication → Users → Add user («Auto Confirm User»). Після цього він з'явиться тут — оберіть, до якої точки він належить.</p>
+          <div class="tbl" style="margin-top:12px"><table>
+            <thead><tr><th>Користувач</th><th>Роль</th><th>Точка / склад</th><th>Останній вхід</th><th></th></tr></thead>
+            <tbody id="aUserRows"></tbody></table></div>
+        </div>
+      </div>
     </section>
   </main>
 </div>
@@ -211,7 +233,7 @@
 <div class="modal" id="pickM"><div class="card">
   <div class="row between"><h3>📋 Вибір товару</h3><button class="x" data-close>✕</button></div>
   <input id="pickQ" placeholder="🔍 Назва, код або штрихкод" style="margin:12px 0 8px" autocomplete="off">
-  <div style="max-height:55vh;overflow:auto"><table><thead><tr><th>Товар</th><th class="num">Залишок</th><th class="num">У документі</th></tr></thead>
+  <div style="max-height:55vh;overflow:auto"><table><thead id="pickHead"><tr><th data-s="name" class="sortable">Товар</th><th data-s="qty" class="num sortable">Залишок</th><th data-s="doc" class="num sortable">У документі</th></tr></thead>
     <tbody id="pickRows"></tbody></table></div>
   <div class="row between" style="margin-top:10px"><small class="muted" id="pickMore"></small><button class="btn" data-close>Готово</button></div>
 </div></div>
@@ -225,11 +247,11 @@
     <label>Код<input id="nCode" maxlength="40"></label>
     <label>Штрихкод<input id="nBarcode" maxlength="40"></label>
     <label>Ціна продажу, ₴<input id="nPrice" inputmode="decimal" placeholder="0.00"></label>
-    <label>Група<input id="nGroup" list="groupList"></label>
+    <label>Група<input id="nGroup" list="groupList" placeholder="Напої › Соки" title="Підгрупа — через ›, як у списку"></label>
     <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px"><input type="checkbox" id="nWeight"> Ваговий (кг)</label>
   </div>
   <datalist id="groupList"></datalist>
-  <div class="warn" style="margin-top:12px">Товар з'явиться в хмарній базі. У касі й Checkbox — коли каса почне брати довідник із хмари (наступний етап).</div>
+  <p class="muted" style="margin:12px 0 0;font-size:13px">Каси підхоплять новий товар протягом ~15 с і самі заведуть його в Checkbox.</p>
   <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="nSave">Створити й додати</button></div>
 </div></div>
 
@@ -245,14 +267,14 @@
     <label><span>Ціна на точці «<span id="eWhName"></span>», ₴</span><input id="eWhPrice" inputmode="decimal" placeholder="як базова"></label>
     <label>Собівартість, ₴<input id="eCost" inputmode="decimal" placeholder="—"></label>
     <label>Постачальник<input id="eSupplier" list="supplierList" maxlength="120"></label>
-    <label>Група<input id="eGroup" list="groupList" maxlength="120"></label>
+    <label>Група<input id="eGroup" list="groupList" maxlength="120" placeholder="Напої › Соки" title="Підгрупа — через ›, як у списку"></label>
     <div class="row" style="align-items:flex-end;gap:18px">
       <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px"><input type="checkbox" id="eWeight"> Ваговий (кг)</label>
       <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px"><input type="checkbox" id="eTrack"> Вести залишок</label>
     </div>
   </div>
-  <div class="warn" style="margin-top:12px">Зміни зберігаються в хмарній базі одразу. У касі й Checkbox картка оновиться, коли каса почне брати
-    довідник із хмари (наступний етап); до того правку на касі може перезаписати її власна версія товару.</div>
+  <p class="muted" style="margin:12px 0 0;font-size:13px">Каси підхоплять зміни протягом ~15 с і самі відправлять їх у Checkbox.
+    Ціна на точці діє лише на касах цієї точки.</p>
   <div class="row between" style="margin-top:12px">
     <button class="btn sec" id="eDelete" style="color:var(--bad)">🗑 Видалити товар</button>
     <span class="row"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="eSave">Зберегти</button></span>
@@ -264,6 +286,37 @@
   <div class="row between"><h3 id="infoT"></h3><span class="row"><button class="btn sec small" id="infoEdit" style="display:none">✎ Редагувати</button><button class="x" data-close>✕</button></span></div>
   <div id="infoB" style="margin-top:10px"></div>
   <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-close>Закрити</button></div>
+</div></div>
+
+<!-- склад / точка -->
+<div class="modal" id="whM"><div class="card" style="max-width:520px">
+  <div class="row between"><h3 id="whT">Склад</h3><button class="x" data-close>✕</button></div>
+  <div class="grid2" style="margin-top:12px">
+    <label style="grid-column:1/-1">Назва<input id="whName" maxlength="100"></label>
+    <label>Тип<select id="whKind"><option value="store">Точка з касою</option><option value="warehouse">Склад</option>
+      <option value="online">Інтернет-магазин</option></select></label>
+    <label>Фіскальний номер каси (необов'язково)<input id="whFn" maxlength="40"></label>
+    <label class="row" style="flex-direction:row;align-items:center;color:var(--text);font-size:14px;grid-column:1/-1">
+      <input type="checkbox" id="whActive"> Активний (видно в списках, можна проводити документи)</label>
+  </div>
+  <p class="muted" style="margin:12px 0 0;font-size:13px">Вимкнути склад можна, лише коли до нього не прив'язано жодного користувача.
+    Залишки й документи вимкненого складу зберігаються.</p>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="whSave">Зберегти</button></div>
+</div></div>
+
+<!-- користувач / каса -->
+<div class="modal" id="usrM"><div class="card" style="max-width:520px">
+  <div class="row between"><h3 id="usrT">Користувач</h3><button class="x" data-close>✕</button></div>
+  <div class="grid2" style="margin-top:12px">
+    <label style="grid-column:1/-1">Назва (як показувати в документах)<input id="usrName" maxlength="100" placeholder="напр. Каса 2"></label>
+    <label>Роль<select id="usrRole"></select></label>
+    <label>Точка / склад<select id="usrWh"></select></label>
+  </div>
+  <div class="warn" id="usrWarn" style="display:none;margin-top:12px"></div>
+  <div class="row between" style="margin-top:12px">
+    <button class="btn sec" id="usrRemove" style="color:var(--bad)">Забрати доступ</button>
+    <span class="row"><button class="btn sec" data-close>Скасувати</button><button class="btn" id="usrSave">Зберегти</button></span>
+  </div>
 </div></div>
 
 <!-- підтвердження -->
@@ -307,8 +360,12 @@ function ask(text, title, okText) {
 async function busy(btn, fn) { btn.disabled = true; try { return await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; } }
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() :
   'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
+// клік по тлі закриває вікно, лише якщо кнопку миші й натиснули на тлі: виділення тексту у вікні,
+// відпущене поза ним, вікно не закриває
+let modalDownOn = null;
+document.addEventListener('mousedown', e => { modalDownOn = e.target; }, true);
 document.querySelectorAll('.modal').forEach(m => {
-  m.addEventListener('click', e => { if (e.target === m || e.target.closest('[data-close]')) m.classList.remove('show'); });
+  m.addEventListener('click', e => { if ((e.target === m && modalDownOn === m) || e.target.closest('[data-close]')) m.classList.remove('show'); });
 });
 document.addEventListener('keydown', e => {          // Esc закриває верхнє вікно (крім підтвердження — там «Скасувати»)
   if (e.key !== 'Escape') return;
@@ -407,14 +464,28 @@ async function start() {
   $('#loginView').style.display = 'none'; $('#appView').style.display = '';
   const ROLE = { admin: 'адміністратор', storekeeper: 'склад', cashier: 'каса' };
   $('#whoLbl').textContent = `${me.name || LS.get('conn', {}).email || ''} · ${ROLE[me.role] || me.role}`;
-  const list = me.role === 'cashier' ? (me.warehouse ? [me.warehouse] : []) : me.warehouses;
-  if (!list.length) { toast('У базі немає складів — додайте їх (cloud/setup_example.sql)', true); return; }
-  $('#whSel').innerHTML = list.map(w => `<option value="${w.id}">${esc(w.name)}${w.kind === 'warehouse' ? ' · склад' : w.kind === 'online' ? ' · інтернет' : ''}</option>`).join('');
-  const saved = LS.get('wh', null);
-  $('#whSel').value = list.some(w => w.id === saved) ? saved : (me.warehouse && list.some(w => w.id === me.warehouse.id) ? me.warehouse.id : list[0].id);
-  $('#whSel').disabled = list.length < 2;
+  $('#navAdmin').style.display = canEdit() ? '' : 'none';
+  if (!fillWh(LS.get('wh', null))) {
+    if (!canEdit()) { toast('Вашій касі ще не призначено точку — зверніться до складу чи адміністратора', true); return; }
+    toast('У базі ще немає складів — додайте перший', true); showPane('admin'); return;
+  }
   await selectWh();
-  showPane(LS.get('pane', 'stock'), LS.get('kind', 'SUPPLY'));
+  const pane = LS.get('pane', 'stock');
+  showPane(pane === 'admin' && !canEdit() ? 'stock' : pane, LS.get('kind', 'SUPPLY'));
+}
+// список складів у шапці; повертає false, якщо обрати нічого
+function fillWh(prefer) {
+  const list = me.role === 'cashier' ? (me.warehouse ? [me.warehouse] : []) : me.warehouses;
+  $('#whSel').innerHTML = list.map(w => `<option value="${w.id}">${esc(w.name)}${w.kind === 'warehouse' ? ' · склад' : w.kind === 'online' ? ' · інтернет' : ''}</option>`).join('');
+  $('#whSel').disabled = list.length < 2;
+  if (!list.length) { wh = null; $('#stWh').textContent = $('#jWh').textContent = ''; return false; }
+  $('#whSel').value = list.some(w => w.id === prefer) ? prefer : (me.warehouse && list.some(w => w.id === me.warehouse.id) ? me.warehouse.id : list[0].id);
+  return true;
+}
+// після змін у «Склади й каси»: свіжий список складів (назви, нові, вимкнені)
+async function refreshWarehouses() {
+  try { me = await rpc('kasa_whoami'); } catch (e) { toast(e.message, true); return; }
+  if (fillWh(wh && wh.id)) await selectWh();
 }
 $('#whSel').onchange = () => selectWh();
 async function selectWh() {
@@ -495,12 +566,14 @@ function updateCounts() { for (const k of ['SUPPLY', 'WRITEOFF', 'TRANSFER', 'IN
   const d = drafts[k] || LS.get('draft_' + k, null); $('#n' + k).textContent = d && d.lines.length ? d.lines.length : ''; } }
 
 function showPane(p, k) {
+  if (!wh && p !== 'admin') { toast('Спершу додайте склад у «Склади й каси»', true); return; }
   curPane = p; if (k) kind = k; LS.set('pane', p); LS.set('kind', kind);
   document.querySelectorAll('.pane').forEach(x => x.classList.toggle('on', x.id === 'p-' + p));
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.p === p && (p !== 'doc' || b.dataset.k === kind)));
   if (p === 'doc') { renderDoc(); setTimeout(() => $('#dScan').focus(), 30); }
   if (p === 'docs') { if (!$('#jFrom').value) resetDocsFilter(); loadDocs(); }
   if (p === 'stock') renderStock();
+  if (p === 'admin') loadAdmin();
 }
 $('#nav').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) showPane(b.dataset.p, b.dataset.k); };
 
@@ -527,7 +600,7 @@ function renderDoc(hotCode) {
   }
   const missingTo = kind === 'TRANSFER' && !others.length;
   $('#dWarn').style.display = missingTo ? '' : 'none';
-  $('#dWarn').textContent = missingTo ? 'Немає іншого складу, куди переміщувати — додайте його в kasa_warehouses' : '';
+  $('#dWarn').textContent = missingTo ? 'Немає іншого складу, куди переміщувати — додайте його в «Склади й каси»' : '';
   const cost = kind === 'SUPPLY', inv = kind === 'INVENTORY';
   $('#dHead').innerHTML = `<tr><th>Товар</th><th class="num">Залишок</th><th class="num">${inv ? 'Фактично' : 'Кількість'}</th>
     ${cost ? '<th class="num">Собівартість, ₴</th><th class="num">Сума, ₴</th>' : inv ? '<th class="num">Різниця</th>' : '<th class="num">Стане</th>'}<th></th></tr>`;
@@ -630,9 +703,27 @@ $('#dPost').onclick = () => busy($('#dPost'), async () => {
 
 // вибір зі списку
 function openPick(q) { $('#pickQ').value = q || ''; renderPick(); $('#pickM').classList.add('show'); setTimeout(() => $('#pickQ').focus(), 30); }
+// сортування — клік по заголовку колонки (повторний — у зворотному порядку); порожні значення — завжди внизу
+let pickSort = { key: 'name', dir: 1 };
+$('#pickHead').onclick = e => {
+  const th = e.target.closest('th[data-s]'); if (!th) return;
+  const k = th.dataset.s;
+  pickSort = pickSort.key === k ? { key: k, dir: -pickSort.dir } : { key: k, dir: k === 'name' ? 1 : -1 };
+  renderPick(); $('#pickQ').focus();
+};
 function renderPick() {
   const q = $('#pickQ').value.trim(), inDoc = new Map(draft().lines.map(l => [l.code, l.qty]));
   const list = goods.filter(g => !q || match(g, q)), MAX = 200;
+  const { key, dir } = pickSort;
+  const val = g => key === 'qty' ? (g.track_stock === false ? null : g.qty) : key === 'doc' ? inDoc.get(String(g.code).trim()) : null;
+  const byName = (a, b) => String(a.name).localeCompare(String(b.name), 'uk');
+  list.sort((a, b) => {
+    if (key === 'name') return byName(a, b) * dir;
+    const x = val(a), y = val(b);
+    if (x == null || y == null) return x != null ? -1 : y != null ? 1 : byName(a, b);
+    return x !== y ? (x - y) * dir : byName(a, b);
+  });
+  $('#pickHead').querySelectorAll('th[data-s]').forEach(th => th.dataset.dir = th.dataset.s === key ? (dir > 0 ? '▲' : '▼') : '');
   $('#pickRows').innerHTML = list.slice(0, MAX).map(g => `<tr class="click" data-code="${esc(g.code)}">
     <td>${esc(g.name)}<br><small>код ${esc(g.code)}${(g.barcodes || [])[0] ? ' · ' + esc(g.barcodes[0]) : ''}</small></td>
     <td class="num"><small>${qtyStr(g.qty, g.is_weight)}</small></td>
@@ -717,10 +808,18 @@ async function loadDocs() {
   $('#jRows').innerHTML = docs.map((d, i) => {
     const dir = d.kind === 'TRANSFER' ? (d.incoming ? `${esc(d.warehouse)} → <b>${esc(d.to_warehouse)}</b>` : `<b>${esc(d.warehouse)}</b> → ${esc(d.to_warehouse)}`) : esc(d.warehouse);
     return `<tr class="click" data-i="${i}"><td>${fmtDT(d.created_at)}</td>
-      <td>${KIND[d.kind] || d.kind}${d.doc_no ? ' <small>№' + esc(d.doc_no) + '</small>' : ''}${d.kind === 'TRANSFER' ? ` <span class="tag">${d.incoming ? 'вхідне' : 'вихідне'}</span>` : ''}</td>
+      <td>${KIND[d.kind] || d.kind}${d.doc_no ? ' <small>№' + esc(d.doc_no) + '</small>' : ''}${d.kind === 'TRANSFER' ? ` <span class="tag">${d.incoming ? 'вхідне' : 'вихідне'}</span>` : ''}${negTag(d)}</td>
       <td><small>${dir}</small></td><td>${esc(d.party || '')}</td><td class="num">${(d.lines || []).length}</td>
       <td class="num">${d.total != null ? uah(d.total) : ''}</td><td><small>${esc(d.author)}</small></td></tr>`;
   }).join('') || '<tr><td colspan="7" class="empty">Документів за цей період немає</td></tr>';
+}
+// v6: документ, після якого залишок пішов у мінус (каса продала більше, ніж було на точці)
+function negTag(d) {
+  const neg = (d.meta && d.meta.negative) || [], ok = d.meta && d.meta.negative_ok;
+  if (!neg.length && !ok) return '';
+  const who = ok && ok.cashier ? `, підтвердив касир ${ok.cashier}` : ok ? ', підтвердив касир' : '';
+  const t = neg.map(n => `${n.name}: ${n.qty / 1000}`).join('; ');
+  return ` <span class="tag neg" title="${esc((t ? 'Мінусовий залишок — ' + t : 'Продано в мінус') + who)}">⚠ мінус</span>`;
 }
 ['#jKind', '#jFrom', '#jTo'].forEach(id => $(id).onchange = loadDocs);
 let jt; $('#jParty').oninput = () => { clearTimeout(jt); jt = setTimeout(loadDocs, 400); };
@@ -743,6 +842,99 @@ $('#jRows').onclick = e => {
     </tbody></table></div>${d.total != null ? `<p class="muted" style="margin:10px 0 0">Сума документа: <b>${uah(d.total)} ₴</b></p>` : ''}`;
   $('#infoM').classList.add('show');
 };
+
+// ════════════════ склади й каси (склад / адміністратор) ════════════════
+const WH_KIND = { store: 'точка з касою', warehouse: 'склад', online: 'інтернет-магазин' };
+const ROLE_NAME = { cashier: 'каса', storekeeper: 'склад', admin: 'адміністратор', shop: 'інтернет-магазин' };
+let adminWhs = [], adminUsers = [], editWh = null, editUser = null;
+const canManageUser = u => me.role === 'admin' || u.user_id === me.user_id || !u.role || u.role === 'cashier';
+async function loadAdmin() {
+  try { [adminWhs, adminUsers] = await Promise.all([rpc('kasa_list_warehouses'), rpc('kasa_list_users')]); }
+  catch (e) { toast(e.message, true); return; }
+  renderAdmin();
+}
+function renderAdmin() {
+  $('#aWhRows').innerHTML = adminWhs.map((w, i) => `<tr class="click" data-i="${i}" style="${w.active ? '' : 'opacity:.55'}">
+    <td><b>${esc(w.name)}</b>${w.active ? '' : ' <span class="tag">вимкнено</span>'}</td><td>${WH_KIND[w.kind] || esc(w.kind)}</td>
+    <td>${esc(w.fiscal_number || '')}</td><td class="num">${w.users || ''}</td><td class="num">${w.positions || ''}</td>
+    <td class="num"><button class="btn sec small" title="Змінити">✎</button></td></tr>`).join('')
+    || '<tr><td colspan="6" class="empty">Складів ще немає — додайте перший</td></tr>';
+  $('#aUserRows').innerHTML = adminUsers.map((u, i) => {
+    const can = canManageUser(u);
+    return `<tr class="${can ? 'click' : ''}" data-i="${i}">
+      <td>${esc(u.name || u.email)}${u.name ? `<br><small>${esc(u.email)}</small>` : ''}${u.user_id === me.user_id ? ' <span class="tag">це ви</span>' : ''}</td>
+      <td>${u.role ? ROLE_NAME[u.role] || esc(u.role) : '<span class="tag">без доступу</span>'}</td>
+      <td>${u.warehouse ? esc(u.warehouse) : u.role === 'cashier' ? '<span class="neg">не вибрано</span>' : '<span class="zero">—</span>'}</td>
+      <td><small>${u.last_sign_in_at ? fmtDT(u.last_sign_in_at) : '—'}</small></td>
+      <td class="num">${can ? '<button class="btn sec small" title="Змінити">✎</button>' : ''}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="empty">Користувачів немає — створіть їх у Supabase → Authentication</td></tr>';
+}
+$('#aReload').onclick = e => busy(e.target, loadAdmin);
+
+function openWh(w) {
+  editWh = w || null;
+  $('#whT').textContent = w ? 'Склад · ' + w.name : 'Новий склад';
+  $('#whName').value = w ? w.name : ''; $('#whKind').value = w ? w.kind : 'store';
+  $('#whFn').value = (w && w.fiscal_number) || ''; $('#whActive').checked = w ? !!w.active : true;
+  $('#whM').classList.add('show'); setTimeout(() => $('#whName').focus(), 30);
+}
+$('#aNewWh').onclick = () => openWh(null);
+$('#aWhRows').onclick = e => { const tr = e.target.closest('tr[data-i]'); if (tr) openWh(adminWhs[+tr.dataset.i]); };
+$('#whSave').onclick = () => busy($('#whSave'), async () => {
+  const name = $('#whName').value.trim();
+  if (!name) return toast('Вкажіть назву складу', true);
+  const r = await rpc('kasa_save_warehouse', { w: { id: editWh ? editWh.id : null, name, kind: $('#whKind').value,
+    fiscal_number: $('#whFn').value.trim() || null, active: $('#whActive').checked } });
+  $('#whM').classList.remove('show');
+  toast(r && r.created ? `Склад «${name}» додано` : `Склад «${name}» збережено`);
+  await refreshWarehouses(); await loadAdmin();
+});
+$('#whName').onkeydown = e => { if (e.key === 'Enter') $('#whSave').click(); };
+
+function openUser(u) {
+  editUser = u;
+  const self = u.user_id === me.user_id;
+  const roles = me.role === 'admin' ? ['cashier', 'storekeeper', 'admin', 'shop'] : self ? [me.role] : ['cashier'];
+  $('#usrT').textContent = u.email;
+  $('#usrName').value = u.name || '';
+  $('#usrRole').innerHTML = roles.map(r => `<option value="${r}">${ROLE_NAME[r]}</option>`).join('');
+  $('#usrRole').value = u.role && roles.includes(u.role) ? u.role : roles[0];
+  $('#usrRole').disabled = self || roles.length < 2;
+  const act = adminWhs.filter(w => w.active);
+  $('#usrWh').innerHTML = '<option value="">— не прив\'язано —</option>' +
+    act.map(w => `<option value="${w.id}">${esc(w.name)} · ${WH_KIND[w.kind] || w.kind}</option>`).join('');
+  $('#usrWh').value = u.warehouse_id && act.some(w => w.id === u.warehouse_id) ? u.warehouse_id : '';
+  $('#usrRemove').style.display = !self && u.role ? '' : 'none';
+  $('#usrSave').textContent = u.role ? 'Зберегти' : 'Надати доступ';
+  updUsrWarn();
+  $('#usrM').classList.add('show'); setTimeout(() => $('#usrName').focus(), 30);
+}
+function updUsrWarn() {
+  const u = editUser, role = $('#usrRole').value, nw = $('#usrWh').value, w = adminWhs.find(x => x.id === nw);
+  let t = '';
+  if (role === 'cashier' && !nw) t = 'Касі потрібна точка, з якої вона продає.';
+  else if (role === 'cashier' && u.role === 'cashier' && u.warehouse_id && nw !== u.warehouse_id)
+    t = `Касу буде переведено з «${u.warehouse || '?'}» на «${w ? w.name : '?'}». Після «⟳ Синхронізувати» каса візьме товари, ціни й залишки нової точки; чеки, пробиті до переведення, лишаться на попередній.`;
+  else if (role === 'cashier' && w && w.kind !== 'store') t = 'Це не точка з касою — каса продаватиме із залишків цього складу.';
+  $('#usrWarn').textContent = t; $('#usrWarn').style.display = t ? '' : 'none';
+}
+$('#usrRole').onchange = $('#usrWh').onchange = updUsrWarn;
+$('#aUserRows').onclick = e => { const tr = e.target.closest('tr.click[data-i]'); if (tr) openUser(adminUsers[+tr.dataset.i]); };
+async function saveUser(remove) {
+  const u = editUser, role = remove ? null : $('#usrRole').value, wid = $('#usrWh').value || null;
+  if (!remove && role === 'cashier' && !wid) return toast('Оберіть точку для каси', true);
+  if (remove && !(await ask(`Забрати доступ у ${u.email}?\nКаса чи склад із цим входом більше не зможе працювати з онлайн-базою. ` +
+                            'Сам користувач у Supabase лишиться — доступ можна повернути тут же.', 'Доступ до бази', 'Забрати'))) return;
+  const r = await rpc('kasa_save_profile', { prof: { user_id: u.user_id, role, warehouse_id: wid, name: $('#usrName').value.trim() || null } });
+  $('#usrM').classList.remove('show');
+  const who = $('#usrName').value.trim() || u.name || u.email;
+  toast(remove ? `Доступ ${u.email} забрано` : r && r.moved && role === 'cashier'
+    ? `${who}: точку змінено — на касі натисніть «⟳ Синхронізувати»` : `Збережено: ${who}`);
+  if (u.user_id === me.user_id) await refreshWarehouses();
+  await loadAdmin();
+}
+$('#usrSave').onclick = () => busy($('#usrSave'), () => saveUser(false));
+$('#usrRemove').onclick = () => busy($('#usrRemove'), () => saveUser(true));
 
 // ════════════════ запуск ════════════════
 sbLoad(); updateCounts();

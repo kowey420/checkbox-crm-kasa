@@ -34,7 +34,8 @@ from urllib.parse import parse_qs, urlparse
 import goods_csv
 import kasa_cloud
 import kasa_update
-from checkbox_app import (APP_VERSION, GITHUB_REPO, vat_first, AUTH_MODES, DATA_DIR, LOG_PATH, log, setup_logging, net, CONFIG_PATH, DEFAULT_CLIENT_NAME, DEFAULT_CLIENT_VERSION,
+from checkbox_app import (APP_VERSION, GITHUB_REPO, vat_first, AUTH_MODES, DATA_DIR, LOG_PATH,
+                          BASE_DIR, PROFILE, GROUP_SEP, profile_dir, load_accounts, save_accounts, profile_env, password_hash, log, setup_logging, net, CONFIG_PATH, DEFAULT_CLIENT_NAME, DEFAULT_CLIENT_VERSION,
                           ROUNDING_MODES, CheckboxAPI,
                           CheckboxError, LocalDB, auth_mode, load_config, save_config,
                           build_goods_payload, clean_payment_label, good_tax_codes, new_receipt_id,
@@ -54,6 +55,7 @@ FETCH_OVERLAP = timedelta(hours=2)   # догрузка з Checkbox — з за�
 APP_LOCK = threading.Lock()   # відповідь /api/ping: так повторний запуск упізнає вже запущену касу
 SERVER = None
 RESTART_AFTER_STOP = False   # True — після оновлення запустити нову копію каси
+RESTART_ENV = None           # змінні для нової копії (інший профіль після «Змінити користувача»)
 
 
 class UserError(Exception):
@@ -194,7 +196,8 @@ class App:
         self.auth_ok = auth_ok
         self.auth_error = auth_error
         self.api_factory = api_factory
-        self.cloud = kasa_cloud.CloudSync(db, APP_LOCK, lambda: self.api.cfg, self.apply_cloud_doc)
+        self.cloud = kasa_cloud.CloudSync(db, APP_LOCK, lambda: self.api.cfg, self.apply_cloud_doc, self.apply_cloud_goods,
+                                          self.apply_cloud_stock)
         self.cashier = None
         self.connecting = False     # True, поки при старті йде вхід і синхронізація
         self._shift = {"at": 0.0, "data": None}   # кеш стану зміни (див. shift_state)
@@ -278,6 +281,7 @@ class App:
             "terminal": self.terminal_settings(),
             "log_path": str(LOG_PATH),
             "version": APP_VERSION,
+            "goods_mode": self.goods_mode(),
             "cloud": {"url": cfg.get("cloud_url") or "", "key": cfg.get("cloud_key") or "",
                       "email": cfg.get("cloud_email") or "", "has_password": bool(cfg.get("cloud_password"))},
         }
@@ -325,43 +329,192 @@ class App:
         self.cloud.wake()
         return {"ok": True}
 
-    # ---- правки товарів → Checkbox автоматично (замість кнопки «Синхронізувати») ----
-    AUTO_PUSH_DELAY = 6          # с після останньої правки (кілька правок поспіль — одним імпортом)
-    AUTO_PUSH_RETRY = 60         # с між повторами, якщо Checkbox недоступний
-    _push_timer = None
-    _push_error = None
+    # ---- режим обліку товарів ----
+    GOODS_MODES = {"checkbox": "Checkbox", "local": "Локальна база", "cloud": "Онлайн-база"}
 
-    def schedule_push(self, delay=None):
-        if self._push_timer:
-            self._push_timer.cancel()
-        t = threading.Timer(self.AUTO_PUSH_DELAY if delay is None else delay, self._auto_push)
-        t.daemon = True
-        App._push_timer = t
-        t.start()
+    def goods_mode(self):
+        m = self.api.cfg.get("goods_mode")
+        return m if m in self.GOODS_MODES else "checkbox"
 
-    def _auto_push(self):
-        with APP_LOCK:
-            if not self.db.pending_count():
-                App._push_error = None
-                return
-            if not self.auth_ok:
-                return self.schedule_push(self.AUTO_PUSH_RETRY)
+    def cb_goods(self):
+        """Довідник і залишки веде Checkbox (класичний режим)."""
+        return self.goods_mode() == "checkbox"
+
+    def track_stock(self):
+        """Чи ведеться облік залишків у касі: Checkbox — як налаштовано там; локальна й онлайн-база — завжди."""
+        return self.db.meta("use_leftovers") if self.cb_goods() else True
+
+    def cb_good_ids(self):
+        """Передавати good_id у чек (Checkbox сам списує залишок) — лише в режимі Checkbox."""
+        return self.db.meta("use_leftovers") if self.cb_goods() else False
+
+    def put_good(self, good, existing=None):
+        """Картка / залишок товару: у режимі Checkbox — у чергу правок для Checkbox, інакше — одразу в базу каси."""
+        if self.cb_goods():
+            self.db.put_pending(good, existing)
+        else:
+            self.db.save_local_good(good, existing)
+
+    def set_goods_mode(self, body):
+        mode = (body or {}).get("mode")
+        if mode not in self.GOODS_MODES:
+            raise UserError("Невідомий режим обліку")
+        old = self.goods_mode()
+        if mode == old:
+            return {"mode": mode}
+        if old == "checkbox" and self.db.pending_count():
+            if not body.get("force"):
+                raise UserError(f"Є невідправлені в Checkbox правки товарів ({self.db.pending_count()}). Синхронізуйте їх "
+                                "або перемкніть ще раз — правки лишаться лише в касі", "pending")
+        cfg = dict(self.api.cfg)
+        cfg["goods_mode"] = mode
+        save_config(cfg)
+        self.api.cfg["goods_mode"] = mode
+        if mode != "checkbox":
+            self.db.drop_pending_queue()
+        self.db.set_meta("cloud_enabled", "1" if mode == "cloud" and self.db.meta("cloud_initial_wh") else
+                         (None if mode == "cloud" else "0"))
+        log.info("Режим обліку товарів: %s → %s", self.GOODS_MODES[old], self.GOODS_MODES[mode])
+        if mode == "cloud":
+            self.cloud.wake()
+        return {"mode": mode}
+
+    # ---- кнопка «Синхронізувати» ----
+    def sync_button(self):
+        """Checkbox — як раніше (правки → Checkbox, товари з Checkbox); онлайн-база — обмін з нею; локальна — ставки."""
+        mode = self.goods_mode()
+        if mode == "cloud":
+            if not self.cloud.enabled:
+                raise UserError("Онлайн-базу не підключено — «Налаштування» → «☁ Онлайн-база»")
             try:
-                n = self.push_pending()
-                App._push_error = None
-                log.info("Правки товарів відправлено в Checkbox автоматично: %d", n)
-            except (CheckboxError, net.RequestException, UserError) as e:
-                App._push_error = str(e)
-                log.warning("Правки товарів не відправлено, повторю через %d с: %s", self.AUTO_PUSH_RETRY, e)
-                return self.schedule_push(self.AUTO_PUSH_RETRY)
-        try:
+                r = self.cloud.sync_now()                 # мережа — поза блокуванням каси
+            except kasa_cloud.CloudError as e:
+                raise UserError(f"Онлайн-база: {e}")
             with APP_LOCK:
-                self.sync(groups=False)      # локальна копія — з підтвердженими Checkbox даними
-        except (CheckboxError, net.RequestException, UserError) as e:
-            log.warning("Після відправки правок товари не оновлено: %s", e)
+                self.db.set_meta("synced_at", datetime.now().isoformat(timespec="seconds"))
+                n = self.db.con.execute("SELECT COUNT(*) FROM goods").fetchone()[0]
+            return {"mode": mode, "count": n, "cloud": r, "taxes": None, "no_tax": [], "bad_codes": [],
+                    "pushed": 0, "push_error": None, "pending": 0}
+        with APP_LOCK:
+            r = self.full_sync()
+            r["mode"] = mode
+            return r
 
-    def pending_status(self):
-        return {"pending": self.db.pending_count(), "error": self._push_error}
+
+    def _cloud_group_id(self, name):
+        """
+        Група з хмари — повний шлях «Напої › Соки» (старі картки — лише назва) → група каси.
+        Кожен рівень шукаємо серед наявних груп за назвою й батьком (групи з Checkbox лишаються своїми),
+        відсутні створюємо як cg:<шлях>.
+        """
+        parts = [p.strip() for p in str(name or "").split(GROUP_SEP.strip())]
+        parts = [p for p in parts if p]
+        if not parts:
+            return None
+        parent, path = None, []
+        for part in parts:
+            path.append(part)
+            row = self.db.con.execute(
+                "SELECT id FROM goods_groups WHERE LOWER(TRIM(name)) = LOWER(?) AND parent_id IS ? "
+                "ORDER BY id LIKE 'cg:%', id LIMIT 1", (part, parent)).fetchone()
+            if row:
+                parent = row["id"]
+                continue
+            gid = "cg:" + GROUP_SEP.join(path)
+            self.db.con.execute("INSERT OR REPLACE INTO goods_groups (id, name, parent_id) VALUES (?,?,?)",
+                                (gid, part, parent))
+            parent = gid
+        return parent
+
+    def _drop_empty_cloud_groups(self):
+        """Порожні групи з хмари (cg:…), що лишилися після переходу на дерево груп, — прибрати."""
+        for _ in range(10):
+            cur = self.db.con.execute(
+                "DELETE FROM goods_groups WHERE id LIKE 'cg:%' "
+                "AND id NOT IN (SELECT group_id FROM goods WHERE group_id IS NOT NULL) "
+                "AND id NOT IN (SELECT parent_id FROM goods_groups WHERE parent_id IS NOT NULL)")
+            if not cur.rowcount:
+                break
+
+    def apply_cloud_goods(self, goods):
+        """
+        Онлайн-база головна: картки з хмари одразу пишуться в базу каси. Ціна — ціна точки, якщо є, інакше
+        базова. Нові товари заводяться, видалені в хмарі — прибираються з каси. Повертає кількість змін.
+        """
+        changed = 0
+        with APP_LOCK:
+            extras = self.db.extras()
+            for c in goods:
+                code = str(c.get("code") or "").strip()
+                if not code:
+                    continue
+                row = self.db.con.execute("SELECT * FROM goods WHERE TRIM(code)=?", (code,)).fetchone()
+                if c.get("deleted"):
+                    if row is not None:
+                        with self.db.con:
+                            self.db.con.execute("DELETE FROM goods WHERE id=?", (row["id"],))
+                        log.info("Товар видалено в онлайн-базі: %s «%s»", code, row["name"])
+                        changed += 1
+                    continue
+                price = c.get("wh_price") if c.get("wh_price") is not None else c.get("price")
+                barcodes = [b for b in (c.get("barcodes") or []) if b]
+                gid = self._cloud_group_id(c.get("group_name"))
+                taxes = list(c.get("tax_codes") or [])
+                if row is not None:
+                    barcode = row["barcode"] if row["barcode"] in barcodes else (barcodes[0] if barcodes else None)
+                    new = {"name": c.get("name") or row["name"], "price": int(price if price is not None else row["price"]),
+                           "barcode": barcode, "uktzed": c.get("uktzed") or None, "is_weight": bool(c.get("is_weight")),
+                           "tax_codes": taxes or good_tax_codes(row), "group_id": gid}
+                    old = {"name": row["name"], "price": row["price"], "barcode": row["barcode"] or None,
+                           "uktzed": row["uktzed"] or None, "is_weight": bool(row["is_weight"]),
+                           "tax_codes": good_tax_codes(row), "group_id": row["group_id"]}
+                    if new != old:
+                        self.db.save_local_good({"code": code, **new, "stock": None}, row)
+                        log.info("Картка з онлайн-бази: %s «%s» — %s", code, new["name"], "; ".join(
+                            f"{k}: {old[k]} → {new[k]}" for k in new if new[k] != old[k]))
+                        changed += 1
+                    if not c.get("track_stock", True) and row["count"] is not None:
+                        with self.db.con:
+                            self.db.con.execute("UPDATE goods SET count=NULL WHERE id=?", (row["id"],))
+                else:
+                    self.db.save_local_good({"id": c.get("id"), "code": code, "name": c.get("name") or f"Товар {code}",
+                                             "price": int(price or 0), "barcode": barcodes[0] if barcodes else None,
+                                             "uktzed": c.get("uktzed") or None, "is_weight": bool(c.get("is_weight")),
+                                             "tax_codes": taxes, "group_id": gid, "stock": None,
+                                             "track_stock": c.get("track_stock", True)})
+                    log.info("Новий товар з онлайн-бази: %s «%s»", code, c.get("name"))
+                    changed += 1
+                x = extras.get(code) or {}
+                if (c.get("cost") is not None and c.get("cost") != x.get("cost")) or \
+                        (c.get("supplier") and c.get("supplier") != x.get("supplier")):
+                    self.db.set_extra(code, c.get("cost") if c.get("cost") is not None else x.get("cost"),
+                                      c.get("supplier") or x.get("supplier"))
+            self._drop_empty_cloud_groups()
+            self.db.con.commit()
+            codes = {str(c.get("code") or "").strip() for c in goods}
+            self.cloud.mark_goods_sent([g for g in self.db.all_goods_for_cloud() if str(g.get("code") or "").strip() in codes])
+        return changed
+
+    def apply_cloud_stock(self, stock, full=False):
+        """
+        Залишки точки з онлайн-бази (абсолютні) → у касу. Лише коли черга документів каси порожня.
+        full — це всі залишки точки (касу перевели на іншу точку): товари, яких у списку немає, — 0.
+        """
+        n = 0
+        with APP_LOCK, self.db.con:
+            for s_ in stock:
+                cur = self.db.con.execute("UPDATE goods SET count=? WHERE TRIM(code)=? AND count IS NOT NULL AND count<>?",
+                                          (int(s_["qty"]), str(s_["code"]).strip(), int(s_["qty"])))
+                n += cur.rowcount
+            if full:
+                codes = [str(s_["code"]).strip() for s_ in stock]
+                cur = self.db.con.execute(
+                    "UPDATE goods SET count=0 WHERE count IS NOT NULL AND count<>0 AND TRIM(code) NOT IN "
+                    "(SELECT value FROM json_each(?))", (json.dumps(codes, ensure_ascii=False),))
+                n += cur.rowcount
+        if n:
+            log.info("Залишки з онлайн-бази: оновлено %d товарів", n)
+        return n
 
     CLOUD_KIND = {"TRANSFER": "Переміщення", "SUPPLY": "Приймання (склад)", "WRITEOFF": "Списання (склад)",
                   "INVENTORY": "Інвентаризація (склад)", "SALE": "Продаж", "RETURN": "Повернення", "ORDER": "Замовлення"}
@@ -389,7 +542,7 @@ class App:
                         "stock": before + qty}
                 if row["group_id"]:
                     good["group_id"] = row["group_id"]
-                self.db.put_pending(good, row)
+                self.put_good(good, row)
                 cost = ln.get("cost")
                 line_sum = (cost * abs(qty) + 500) // 1000 if cost is not None else None
                 total += line_sum or 0
@@ -406,12 +559,7 @@ class App:
             doc_id = self.db.add_stock_doc(kind, party[:120], doc.get("doc_no"), out_lines, total, cloud=False)
             log.info("Документ складу → каса №%d (%s): %s", doc_id, party,
                      "; ".join(f"{ln['code']} {ln['delta'] / 1000:+g}" for ln in out_lines))
-            try:
-                self.push_pending()
-                self.db.set_stock_doc(doc_id, "SENT")
-            except (CheckboxError, net.RequestException) as e:
-                self.db.set_stock_doc(doc_id, "PENDING", str(e))
-                log.warning("Документ складу №%d у касі проведено, у Checkbox піде з наступною синхронізацією: %s", doc_id, e)
+            self.db.set_stock_doc(doc_id, "DONE")
 
     # ---- платіжний термінал ----
     def terminal_settings(self):
@@ -593,8 +741,8 @@ class App:
                 self.db.set_extra(good["code"], cost, supplier)
         if code_changed and pending_new:              # новий товар змінив код — собівартість переїжджає з ним
             self.db.move_extra(existing["code"], good["code"])
-        # лише локально: у Checkbox піде автоматично за кілька секунд (schedule_push)
-        self.db.put_pending(good, existing)
+        # режим Checkbox — у чергу правок (піде під час синхронізації); локальна / онлайн-база — одразу в базу каси
+        self.put_good(good, existing)
         if stock is not None and good["code"] and self.db.cloud_on():   # фактичний залишок — інвентаризацією в хмару
             did = self.db.cloud_doc_id("card", good["code"], uuid.uuid4())
             self.db.cloud_enqueue("doc", did, {
@@ -604,7 +752,8 @@ class App:
         if existing is not None and stock is None and prev_stock is not None:
             with self.db.con:                        # правку залишку знято — показуємо залишок Checkbox
                 self.db.con.execute("UPDATE goods SET count=? WHERE TRIM(code)=?", (cb_count, good["code"]))
-        self.schedule_push()
+        if self.goods_mode() == "cloud":
+            self.cloud.queue_changed_goods()
         return {"saved": True, "pending": self.db.pending_count()}
 
     def discard_good(self, body):
@@ -751,7 +900,8 @@ class App:
             "groups": groups,
             "taxes": [dict(t) for t in self.db.taxes()],
             "taxes_source": self.db.meta("taxes_source"),
-            "use_leftovers": self.db.meta("use_leftovers"),
+            "use_leftovers": self.track_stock(),
+            "goods_mode": self.goods_mode(),
             "synced_at": self.db.meta("synced_at"),
             "cash_rounding": self.rounding_mode(),
             "pending": self.db.pending_count(),
@@ -781,6 +931,12 @@ class App:
         return {"taxes": len(taxes), "source": source, "shift_diff": diff}
 
     def sync(self, groups=True):
+        if not self.cb_goods():                      # товари не з Checkbox — з Checkbox лише податкові ставки
+            t = self.refresh_taxes(quiet=True)
+            self.db.set_meta("synced_at", datetime.now().isoformat(timespec="seconds"))
+            n = self.db.con.execute("SELECT COUNT(*) FROM goods").fetchone()[0]
+            return {"count": n, "use_leftovers": True, "bad_codes": [], "taxes": t["taxes"],
+                    "taxes_source": t["source"], "no_tax": no_tax_goods(self.db)}
         goods, use_leftovers, taxes, source = self.call(sync_all, self.api, self.db, False, groups)
         bad = [g["name"] for g in goods if g["code"] != g["code"].strip()]
         return {"count": len(goods), "use_leftovers": use_leftovers, "bad_codes": bad,
@@ -801,8 +957,10 @@ class App:
         """
         Синхронізація при відкритті/закритті зміни: помилка не зриває саму операцію зі зміною.
         Локальні правки відправляються завжди. Товари з порталу (звірка зі змінами, зробленими в кабінеті
-        Checkbox) — раз на день, перед першим відкриттям зміни, і після кожної відправки правок.
+        Checkbox) — раз на день, перед першим відкриттям зміни; далі — лише кнопкою «Синхронізувати».
         """
+        if not self.cb_goods():
+            return {"pushed": 0, "push_error": None, "pending": 0}
         try:
             if opening and not self._synced_today():
                 log.info("Перше відкриття зміни сьогодні — звіряю товари з Checkbox")
@@ -950,12 +1108,65 @@ class App:
         return {"id": receipt["id"], "fiscal_code": receipt.get("fiscal_code"), "value": value}
 
     # ---- продаж ----
+    def _shortages(self, items):
+        """Товари кошика, яких на залишку менше, ніж у чеку: [{id, code, name, want, have}] (кількості в тисячних)."""
+        if not self.track_stock():
+            return []
+        want = {}
+        for it in items or []:
+            if isinstance(it.get("qty"), int):
+                want[it.get("id")] = want.get(it.get("id"), 0) + it["qty"]
+        out = []
+        for gid, qty in want.items():
+            row = self.db.con.execute("SELECT id, code, name, count, is_weight FROM goods WHERE id=?", (gid,)).fetchone()
+            if row and row["count"] is not None and qty > row["count"]:
+                out.append({"id": row["id"], "code": row["code"], "name": row["name"], "want": qty, "have": row["count"],
+                            "is_weight": bool(row["is_weight"])})
+        return out
+
+    def stock_check(self, body):
+        """
+        Перед чеком: чи вистачає залишку. В онлайн-базі — звірка з хмарою (інші каси точки могли вже продати),
+        свіжий залишок пишеться в касу. Без зв'язку — за даними каси. Мережа — поза APP_LOCK.
+        """
+        items = body.get("items") or []
+        source, error = "local", None
+        if self.track_stock() and self.goods_mode() == "cloud" and self.cloud.enabled \
+                and self.db.meta("cloud_enabled") == "1":
+            with APP_LOCK:
+                ids = [it.get("id") for it in items]
+                codes = [str(r["code"]).strip() for r in self.db.con.execute(
+                    f"SELECT code FROM goods WHERE count IS NOT NULL AND id IN ({','.join('?' * len(ids))})", ids)
+                    if str(r["code"] or "").strip()] if ids else []
+            if codes:
+                try:
+                    fresh = self.cloud.stock_of(codes)
+                except kasa_cloud.CloudError as e:
+                    error = str(e)
+                    log.info("Залишок перед чеком: онлайн-базу перевірити не вдалося (%s) — за даними каси", e)
+                else:
+                    with APP_LOCK, self.db.con:
+                        for code, qty in fresh.items():
+                            self.db.con.execute("UPDATE goods SET count=? WHERE TRIM(code)=? AND count IS NOT NULL",
+                                                (qty, code))
+                    source = "cloud"
+        with APP_LOCK:
+            short = self._shortages(items)
+        if short:
+            log.info("Залишок перед чеком (%s): не вистачає — %s", source,
+                     ", ".join(f"{s['name']} {s['want'] / 1000:g} > {s['have'] / 1000:g}" for s in short))
+        return {"short": short, "source": source, "error": error}
+
     def _cart(self, body):
         """Кошик з інтерфейсу → (рядки, знижки рядків, знижки чека, суми рядків, разом, облік залишків)."""
         items = body.get("items") or []
         if not items:
             raise UserError("Кошик порожній")
-        use_leftovers = self.db.meta("use_leftovers")
+        use_leftovers = self.track_stock()
+        short = self._shortages(items)
+        if short and not body.get("allow_negative"):
+            raise UserError("Недостатньо залишку: " + ", ".join(
+                f"{s['name']} (у чеку {s['want'] / 1000:g}, є {s['have'] / 1000:g})" for s in short), code="STOCK_SHORT")
         cart, all_marks = [], set()
         for it in items:
             row = self.db.con.execute("SELECT * FROM goods WHERE id=?", (it.get("id"),)).fetchone()
@@ -964,8 +1175,6 @@ class App:
             qty = it.get("qty")
             if not isinstance(qty, int) or qty <= 0 or (not row["is_weight"] and qty % 1000):
                 raise UserError(f"Невірна кількість: {row['name']}")
-            if use_leftovers and row["count"] is not None and qty > row["count"]:
-                raise UserError(f"Недостатньо залишку: {row['name']}")
 
             marks = it.get("marks") or []
             if not isinstance(marks, list) or not all(isinstance(m, str) for m in marks):
@@ -1012,7 +1221,7 @@ class App:
         if total <= 0:
             raise UserError("Сума чека має бути більшою за нуль")
 
-        return cart, line_ds, receipt_ds, line_totals, total, use_leftovers
+        return cart, line_ds, receipt_ds, line_totals, total, self.cb_good_ids()
 
     def _payment(self, body, payment_type):
         """Дані ЕПЗ, сира відповідь терміналу й назва оплати з запиту."""
@@ -1071,10 +1280,17 @@ class App:
             log.warning("Сума чека %s у Checkbox %s ≠ розрахованій касою %s", receipt["id"], receipt["total_sum"], total)
         for g, qty, _ in cart:
             self.db.decrease_count(g["id"], qty)
+        neg_meta = None
+        if body.get("allow_negative"):              # касир підтвердив продаж у мінус — позначка в документі для складу
+            minus = [g["code"] for g, _, _ in cart
+                     if ((self.db.con.execute("SELECT count FROM goods WHERE id=?", (g["id"],)).fetchone() or [0])[0] or 0) < 0]
+            neg_meta = {"negative_ok": {"cashier": self.cashier or "", "goods": minus}}
         self.db.add_sale(receipt, payment_type,
                          [{"name": g["name"], "code": g["code"], "qty": qty, "price": g["price"], "sum": t,
                            **({"excise_barcodes": m} if m else {})}
-                          for (g, qty, m), t in zip(cart, line_totals)], label, details)
+                          for (g, qty, m), t in zip(cart, line_totals)], label, details, doc_meta=neg_meta)
+        if body.get("allow_negative"):
+            log.warning("Чек %s проведено з мінусовим залишком — підтвердив касир %s", receipt["id"], self.cashier or "—")
         log.info("Продаж: чек %s, ФН %s, %.2f грн, %s%s, позицій %d", receipt["id"], receipt.get("fiscal_code"),
                  (receipt.get("total_sum") or total) / 100, payment_type, f" ({label})" if label else "", len(cart))
         return {"id": receipt["id"], "fiscal_code": receipt.get("fiscal_code"),
@@ -1127,7 +1343,7 @@ class App:
                     "tax_codes": good_tax_codes(row), "stock": before + m["qty"]}
             if row["group_id"]:
                 good["group_id"] = row["group_id"]
-            self.db.put_pending(good, row)
+            self.put_good(good, row)
             x = self.db.extras().get(good["code"]) or {}
             cost = m["cost"] if m["cost"] is not None else x.get("cost")
             if m["cost"] is not None or supplier:
@@ -1141,6 +1357,11 @@ class App:
                  f" (док. {doc_no})" if doc_no else "", len(out_lines), total / 100,
                  "; ".join(f"{ln['code']} +{ln['qty'] / 1000:g}" for ln in out_lines))
         result = {"doc_id": doc_id, "positions": len(out_lines), "total_cost": total, "sent": False}
+        if not self.cb_goods():                     # локальна / онлайн-база: залишок уже в касі (і в черзі хмари)
+            self.db.set_stock_doc(doc_id, "DONE")
+            if self.goods_mode() == "cloud":
+                self.cloud.queue_changed_goods()     # собівартість і постачальник — у картку в хмарі
+            return dict(result, sent=True, local=True)
         try:
             result["pushed"] = self.push_pending()
             self.db.set_stock_doc(doc_id, "SENT")
@@ -1182,7 +1403,7 @@ class App:
                 errors.append("товар не знайдено — оновіть сторінку")
                 continue
             if row["pending"] == "new":
-                errors.append(f"«{row['name']}» ще не в Checkbox — зачекайте кілька секунд")
+                errors.append(f"«{row['name']}» ще не в Checkbox — спершу синхронізуйте")
             elif row["count"] is None:
                 errors.append(f"«{row['name']}»: залишок не ведеться — списувати нічого")
             elif qty > row["count"]:
@@ -1201,7 +1422,7 @@ class App:
                     "tax_codes": good_tax_codes(row), "stock": row["count"] - qty}
             if row["group_id"]:
                 good["group_id"] = row["group_id"]
-            self.db.put_pending(good, row)
+            self.put_good(good, row)
             cost = (extras.get(good["code"]) or {}).get("cost")
             line_sum = (cost * qty + 500) // 1000 if cost is not None else None
             total += line_sum or 0
@@ -1211,6 +1432,9 @@ class App:
         log.info("Списання №%d (%s): %d позицій на %.2f ₴ за собівартістю — %s", doc_id, reason, len(out_lines),
                  total / 100, "; ".join(f"{ln['code']} −{ln['qty'] / 1000:g}" for ln in out_lines))
         result = {"doc_id": doc_id, "positions": len(out_lines), "total_cost": total, "sent": False}
+        if not self.cb_goods():
+            self.db.set_stock_doc(doc_id, "DONE")
+            return dict(result, sent=True, local=True)
         try:
             result["pushed"] = self.push_pending()
             self.db.set_stock_doc(doc_id, "SENT")
@@ -1310,6 +1534,8 @@ class App:
     GROUP_NAME_MAX = 100
 
     def _refresh_groups(self):
+        if not self.cb_goods():                     # групи живуть у касі (онлайн-база — назвою групи в картці)
+            return
         groups = self.call(self.api.get_groups)
         if groups is not None:
             self.db.replace_groups(groups)
@@ -1333,11 +1559,24 @@ class App:
                 if x == gid:
                     raise UserError("Групу не можна перенести в неї саму чи в її підгрупу")
                 x, n = (rows.get(x) or {}).get("parent_id"), n + 1
-            self.call(self.api.update_group, gid, name, description, parent)
+            if self.cb_goods():
+                self.call(self.api.update_group, gid, name, description, parent)
+            else:
+                with self.db.con:
+                    self.db.con.execute("UPDATE goods_groups SET name=?, description=?, parent_id=? WHERE id=?",
+                                        (name, description, parent, gid))
+                if self.goods_mode() == "cloud":
+                    self.cloud.queue_changed_goods()  # назва групи — у картках товарів у хмарі
             log.info("Групу «%s» змінено", name)
         else:
-            created = self.call(self.api.create_group, name, description, parent)
-            gid = (created or {}).get("id")
+            if self.cb_goods():
+                created = self.call(self.api.create_group, name, description, parent)
+                gid = (created or {}).get("id")
+            else:
+                gid = "lg-" + uuid.uuid4().hex
+                with self.db.con:
+                    self.db.con.execute("INSERT INTO goods_groups (id, name, parent_id, description) VALUES (?,?,?,?)",
+                                        (gid, name, parent, description))
             log.info("Створено групу «%s» (%s)", name, gid)
         self._refresh_groups()
         return {"id": gid}
@@ -1352,7 +1591,11 @@ class App:
         if n or kids:
             raise UserError(f"У групі є {'товари (' + str(n) + ')' if n else ''}{' і ' if n and kids else ''}"
                             f"{'підгрупи (' + str(len(kids)) + ')' if kids else ''} — спершу перенесіть їх")
-        self.call(self.api.delete_group, gid)
+        if self.cb_goods():
+            self.call(self.api.delete_group, gid)
+        else:
+            with self.db.con:
+                self.db.con.execute("DELETE FROM goods_groups WHERE id=?", (gid,))
         log.info("Групу «%s» видалено", g["name"])
         self._refresh_groups()
         return {"ok": True}
@@ -1362,6 +1605,13 @@ class App:
         rows = {g["id"]: g for g in self.db.group_rows()}
         if gid not in rows or to not in rows or gid == to:
             raise UserError("Оберіть іншу групу")
+        if not self.cb_goods():
+            with self.db.con:
+                n = self.db.con.execute("UPDATE goods SET group_id=? WHERE group_id=?", (to, gid)).rowcount
+            if self.goods_mode() == "cloud":
+                self.cloud.queue_changed_goods()
+            log.info("Товари групи «%s» перенесено в «%s»: %d", rows[gid]["name"], rows[to]["name"], n)
+            return {"moved": n}
         res = self.call(self.api.move_group_goods, gid, to)
         goods, use_leftovers = self.call(self.api.get_all_goods)     # group_id товарів змінився
         self.db.replace_goods(goods, use_leftovers)
@@ -1630,7 +1880,7 @@ class App:
         payment_type = body.get("payment_type")
         if payment_type not in ("CASH", "CASHLESS"):
             raise UserError("Невірний тип оплати")
-        use_leftovers = self.db.meta("use_leftovers")
+        use_leftovers = self.cb_good_ids()
         goods, items, total, seen = [], [], 0, set()
         for it in body.get("items") or []:
             idx, qty = it.get("line"), it.get("qty")
@@ -1662,6 +1912,11 @@ class App:
             for g in goods:
                 if g.get("good_id"):
                     self.db.decrease_count(g["good_id"], -g["quantity"])
+        elif not self.cb_goods():             # локальна / онлайн-база: залишок веде каса
+            with self.db.con:
+                for g in goods:
+                    self.db.con.execute("UPDATE goods SET count = count + ? WHERE TRIM(code)=? AND count IS NOT NULL",
+                                        (g["quantity"], str(g["good"]["code"]).strip()))
         self.db.add_sale(receipt, payment_type, items, label, details, "RETURN", orig["id"], total)
         log.info("Повернення: чек %s до %s, %.2f грн, %s, позицій %d", receipt["id"], orig["id"],
                  total / 100, payment_type, len(items))
@@ -2040,7 +2295,9 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/api/ping":
-            return self._send(200, {"app": APP_ID})
+            return self._send(200, {"app": APP_ID, "data_dir": str(DATA_DIR), "profile": PROFILE})
+        if u.path == "/api/accounts":
+            return self._run(accounts_list, locked=False)
         if u.path == "/api/config":         # лише читає прапорці — без черги, щоб показати «Підключаюся…»
             return self._run(APP.config, locked=False)
         if u.path == "/api/cloud/status":
@@ -2061,7 +2318,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/goods": APP.goods,
         }
         if u.path == "/":
-            self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            self._send(200, PAGE.replace("__KASA_PROFILE__", json.dumps(PROFILE)).encode(), "text/html; charset=utf-8")
         elif u.path in routes:
             self._run(routes[u.path])
         elif u.path == "/img":      # власне зображення плитки; ?v= змінюється при заміні — можна кешувати
@@ -2086,8 +2343,6 @@ class Handler(BaseHTTPRequestHandler):
             self._run(APP.shift, bool(q.get("fresh")))
         elif u.path == "/api/goods/next-code":
             self._run(APP.next_code)
-        elif u.path == "/api/pending":
-            self._run(APP.pending_status, locked=False)
         elif u.path == "/api/stock-docs":
             a = lambda k: (q.get(k) or [""])[0] or None
             self._run(APP.stock_docs, a("kind"), a("supplier"), a("from"), a("to"))
@@ -2113,7 +2368,6 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._send(400, {"error": "Невірний JSON"})
         routes = {
-            "/api/sync": APP.full_sync,
             "/api/shift/open": APP.open_shift,
             "/api/shift/close": APP.close_shift,
             "/api/xreport": APP.x_report,
@@ -2169,10 +2423,18 @@ class Handler(BaseHTTPRequestHandler):
             self._run(APP.discard_good, body)
         elif path == "/api/terminal/save":
             self._run(APP.terminal_save, body)
+        elif path == "/api/sync":                # мережа онлайн-бази — без блокування каси (Checkbox — під ним)
+            self._run(APP.sync_button, locked=False)
+        elif path == "/api/goods-mode":
+            self._run(APP.set_goods_mode, body)
         elif path == "/api/cloud/save":
             self._run(APP.cloud_save, body, locked=False)
         elif path == "/api/cloud/push":
             self._run(APP.cloud_push, locked=False)
+        elif path == "/api/stock/check":         # звірка з онлайн-базою — без блокування каси
+            self._run(APP.stock_check, body, locked=False)
+        elif path == "/api/accounts/login":
+            self._run(accounts_login, body, locked=False)
         elif path == "/api/update/install":
             self._run(update_install, (body or {}).get("target") or "stable")
         elif path == "/api/quit":
@@ -2377,6 +2639,10 @@ PAGE = r"""<!DOCTYPE html>
   th.sortable { cursor: pointer; user-select: none; } th.sortable:hover { color: var(--text); }
   th.sortable[data-dir]:not([data-dir=""])::after { content: ' ' attr(data-dir); font-size: 10px; color: var(--accent); }
   #spDocs tr[data-id] { cursor: pointer; } #spDocs tr[data-id]:hover { background: var(--hover); }
+  .modeseg { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .modeseg button { flex: 1; border: 0; background: var(--surface); color: var(--text); font: inherit; padding: 9px 10px; cursor: pointer; }
+  .modeseg button + button { border-left: 1px solid var(--line); }
+  .modeseg button.on { background: var(--accent-btn); color: #fff; font-weight: 600; }
   .spfilter { gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px; }
   .spfilter label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
   .spfilter select { min-width: 220px; width: auto; } .spfilter input[type=date] { width: 160px; }
@@ -2458,6 +2724,11 @@ PAGE = r"""<!DOCTYPE html>
   pre { background: var(--pre); color: #e5e7eb; padding: 16px; border-radius: 8px; overflow: auto; font: 13px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
   .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; padding: 20px; }
   .modal.show { display: flex; }
+  .acct-list { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow: auto; }
+  .acct { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px;
+          border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  .acct.here { cursor: default; border-color: var(--accent, #2563eb); }
+  .acct .tag { font-size: 12px; color: var(--muted); }
   .modal .card { max-width: 560px; width: 100%; max-height: 90vh; overflow: auto; }
   #toast { position: fixed; right: 20px; bottom: 20px; padding: 12px 16px; border-radius: 8px; background: var(--toast); color: #fff; opacity: 0; transform: translateY(10px); transition: .2s; max-width: 420px; pointer-events: none; }
   #toast.show { opacity: 1; transform: none; } #toast.err { background: var(--bad); }
@@ -2582,9 +2853,10 @@ PAGE = r"""<!DOCTYPE html>
   <span id="shiftBadge" class="badge">Зміна: …</span>
   <span id="regInfo" class="who reg"></span>
   <span id="cashierName" class="who"></span>
+  <button class="btn sec small" id="acctBtn" title="Акаунти каси">👤 <span id="acctName">Акаунт</span></button>
   <span class="spacer"></span>
   <small>Товари оновлено: <span id="synced">—</span></small>
-  <span id="pendingBadge" class="badge" style="display:none"></span>
+  <button class="btn sec" id="syncBtn">⟳ Синхронізувати</button>
   <a class="btn sec" id="skladBtn" href="/sklad/" target="_blank" rel="noopener" title="Клієнт складу (хмарна база Supabase)" style="text-decoration:none">📦 Склад</a>
   <button class="btn sec themebtn" id="themeBtn" title="Тема"></button>
   <button class="btn sec" id="settingsBtn" title="Налаштування підключення">⚙ Налаштування</button>
@@ -2668,7 +2940,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card subpane" id="gpGoods">
       <div class="stats">
         <div><span class="muted">Товарів</span><b id="stCount">0</b></div>
-        <div class="statq" id="stZeroBox" data-q="zero" title="Показати товари з нульовим залишком"><span class="muted">Нульовий залишок</span><b id="stZero">0</b></div>
+        <div class="statq" id="stZeroBox" data-q="zero" title="Показати товари з нульовим або мінусовим залишком"><span class="muted">Нуль або мінус</span><b id="stZero">0</b></div>
         <div><span class="muted">Облік залишків</span><b id="stLeft">—</b></div>
         <div class="statq" id="stNoTaxBox" data-q="notax" title="Показати товари без податкової ставки"><span class="muted">Без податку</span><b id="stNoTax">0</b></div>
       </div>
@@ -2678,7 +2950,7 @@ PAGE = r"""<!DOCTYPE html>
         <button class="btn sec" id="scanNewBtn" style="white-space:nowrap" title="Сканером: штрихкод → назва з відкритої бази → картка товару">▦ Сканувати новий товар</button>
         <button class="btn" id="goodAddBtn" style="white-space:nowrap">+ Додати товар</button>
       </div>
-      <p class="muted" style="font-size:12px;margin:6px 0 0">Клікніть товар, щоб змінити його. Зміни одразу діють у касі, а в Checkbox ідуть автоматично за кілька секунд.</p>
+      <p class="muted" style="font-size:12px;margin:6px 0 0">Клікніть товар, щоб змінити його. Зміни одразу діють у касі, а в Checkbox (режим Checkbox) ідуть під час синхронізації (⟳, відкриття або закриття зміни).</p>
       <div class="viewbar"><div class="crumbs" id="gdCrumbs"></div>
         <div class="viewsw" id="gdView"><button data-v="tiles">▦ Плитки</button><button data-v="list">☰ Таблиця</button></div></div>
       <div class="tiles" id="gdTiles"></div>
@@ -2885,7 +3157,7 @@ PAGE = r"""<!DOCTYPE html>
 </div></div>
 <div class="modal" id="settingsModal"><div class="card settings">
   <div class="row" style="justify-content:space-between">
-    <h3 style="margin:0">Налаштування каси</h3>
+    <h3 style="margin:0">Налаштування каси <small class="muted" id="settingsAcct" style="font-weight:400"></small></h3>
     <button class="x" id="settingsClose">✕</button>
   </div>
   <div id="settingsStatus" class="status"></div>
@@ -2938,9 +3210,18 @@ PAGE = r"""<!DOCTYPE html>
     <span>💳 Платіжний термінал: <b id="termSummary">не налаштовано</b></span>
     <button class="btn sec small" id="termCfgOpen">Налаштувати</button>
   </div>
-  <h4 class="sect">☁ Хмарна база (Supabase)</h4>
-  <p class="muted" style="font-size:12px;margin:0 0 8px">Необов'язково. Каса надсилає в хмарну базу довідник, залишки точки,
-    продажі, повернення, поставки й списання; без інтернету — накопичує в черзі. Як налаштувати — README, розділ «Хмарна база».</p>
+  <h4 class="sect">📦 Облік товарів і залишків</h4>
+  <div class="modeseg" id="goodsModeSeg">
+    <button type="button" data-m="checkbox">Checkbox</button>
+    <button type="button" data-m="local">Локальна база</button>
+    <button type="button" data-m="cloud">Онлайн-база</button>
+  </div>
+  <p class="muted" id="goodsModeHint" style="font-size:12px;margin:6px 0 0"></p>
+  <div id="cloudBlock">
+  <h4 class="sect">☁ Онлайн-база (Supabase)</h4>
+  <p class="muted" style="font-size:12px;margin:0 0 8px">Довідник, ціни й залишки — в онлайн-базі (до неї ж підключаються склад та
+    інтернет-магазин). Продажі й документи каси відправляються у фоні, а зміни з бази каса забирає кнопкою «⟳ Синхронізувати».
+    Як налаштувати — README, розділ «Хмарна база».</p>
   <div class="form" style="margin-top:0">
     <label>Адреса проєкту<input type="text" id="cloudUrl" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false"></label>
     <label>Ключ (anon / publishable)<input type="text" id="cloudKey" placeholder="eyJ… або sb_publishable_…" autocomplete="off" spellcheck="false"></label>
@@ -2953,6 +3234,7 @@ PAGE = r"""<!DOCTYPE html>
       <button class="btn sec small" id="cloudPushBtn" style="display:none">⟳ Надіслати зараз</button>
       <button class="btn small" id="cloudSaveBtn">Підключити</button>
     </div>
+  </div>
   </div>
   <h4 class="sect">⬆ Оновлення</h4>
   <div class="verbox">
@@ -3097,7 +3379,7 @@ PAGE = r"""<!DOCTYPE html>
         <span>Залишок, <span id="gStockUnit">шт</span></span><input type="text" id="gStock" inputmode="decimal" placeholder="0"></label>
       <span class="muted" style="font-size:12px;padding-bottom:10px" id="gStockNow"></span>
     </div>
-    <p class="muted" style="font-size:12px;margin:6px 0 0">Новий залишок піде в Checkbox автоматично за кілька секунд (імпорт з автопоставкою: у файлі — підсумковий залишок); у касі діє одразу.
+    <p class="muted" style="font-size:12px;margin:6px 0 0">Режим Checkbox: новий залишок піде в Checkbox під час синхронізації (імпорт з автопоставкою: у файлі — підсумковий залишок); у касі діє одразу.
       Checkbox сам порахує різницю й зробить поставку або списання.</p>
   </div>
   <p class="muted" style="font-size:12px;margin:10px 0 0" id="gNote"></p>
@@ -3289,6 +3571,31 @@ PAGE = r"""<!DOCTYPE html>
     <button class="btn" id="gmOk">Перенести</button>
   </div>
 </div></div>
+<div class="modal" id="acctModal" role="dialog" aria-modal="true"><div class="card" style="max-width:520px">
+  <div class="row" style="justify-content:space-between">
+    <h3 style="margin:0">👤 Акаунти каси</h3>
+    <button class="x" id="acctX" title="Закрити">✕</button>
+  </div>
+  <p class="muted" style="margin:4px 0 10px;font-size:13px">Кожен акаунт онлайн-бази — окрема каса на цьому ПК: свої налаштування, товари, черга й журнал.
+    «Змінити користувача» перезапускає цю вкладку з іншим акаунтом; «Відкрити поруч» запускає ще одну касу на іншому порту.</p>
+  <div id="acctList" class="acct-list"></div>
+  <div class="form" style="margin-top:12px">
+    <label>Пошта<input type="email" id="acctEmail" autocomplete="username" spellcheck="false" placeholder="kasa@приклад.ua"></label>
+    <label>Пароль<input type="password" id="acctPass" autocomplete="current-password"></label>
+    <div id="acctCloudBox" style="display:none">
+      <label>Адреса проєкту Supabase<input type="text" id="acctUrl" spellcheck="false" placeholder="https://<проєкт>.supabase.co"></label>
+      <label>Ключ (publishable)<input type="text" id="acctKey" spellcheck="false" placeholder="sb_publishable_…"></label>
+    </div>
+    <label class="chk"><input type="checkbox" id="acctCopy"> Новому акаунту скопіювати ключ каси й касира Checkbox з цієї каси</label>
+    <p class="muted" style="margin:0;font-size:12px">Зазвичай не треба: у кожного акаунта своя каса Checkbox — ключ ліцензії й касира
+      вкажіть у «⚙ Налаштуваннях» після входу (вони відкриються самі).</p>
+  </div>
+  <div class="status" id="acctStatus" style="display:none;margin-top:10px"></div>
+  <div class="pay" style="margin-top:14px">
+    <button class="btn sec" id="acctOpen">↗ Відкрити поруч</button>
+    <button class="btn" id="acctSwitch">⇄ Змінити користувача</button>
+  </div>
+</div></div>
 <div class="modal" id="askModal" role="dialog" aria-modal="true"><div class="card">
   <div class="row" style="gap:10px"><span class="askicon" id="askIcon">❓</span><h3 style="margin:0" id="askTitle">Підтвердження</h3></div>
   <p id="askText"></p>
@@ -3327,6 +3634,28 @@ PAGE = r"""<!DOCTYPE html>
 
 <script>
 const $ = s => document.querySelector(s);
+// клік по тлі закриває вікно, лише якщо кнопку миші й натиснули на тлі: виділення тексту у вікні,
+// відпущене поза ним, вікно не закриває
+// Кілька акаунтів на одному порту ділять localStorage: чернетки кожного профілю — окремо
+var KASA_PROFILE = __KASA_PROFILE__;
+(function () {
+  const keys = ['kasa_supply_draft', 'kasa_writeoff_draft', 'checkbox_payment_labels', 'checkbox_payment_labels_added', 'checkbox_card_defaults'];
+  try {
+    const was = localStorage.getItem('kasa_profile_active');
+    if (was === KASA_PROFILE) return;
+    if (was !== null) keys.forEach(k => { const v = localStorage.getItem(k); if (v !== null) localStorage.setItem(`prof:${was}:${k}`, v); });
+    keys.forEach(k => {
+      const v = localStorage.getItem(`prof:${KASA_PROFILE}:${k}`);
+      if (v !== null) localStorage.setItem(k, v); else if (was !== null) localStorage.removeItem(k);
+    });
+    localStorage.setItem('kasa_profile_active', KASA_PROFILE);
+  } catch (e) {}
+})();
+var modalDownOn = null;
+document.addEventListener('mousedown', e => { modalDownOn = e.target; }, true);
+document.addEventListener('click', e => {
+  if (e.target.classList && e.target.classList.contains('modal') && modalDownOn !== e.target) e.stopPropagation();
+}, true);
 let images = {};        // власні картинки плиток: {"good:<код>"|"group:<id>": версія}
 let goods = [], cart = [], useLeftovers = false, roundingMode = null, cartTotal = 0, taxes = [];
 let cartDisc = null;
@@ -3480,6 +3809,7 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
 // --- товари ---
 async function loadGoods() {
   const d = await api('/api/goods');
+  goodsMode = d.goods_mode || 'checkbox';
   goods = d.goods; images = d.images || {}; window.suppliers = d.suppliers || []; window.exciseTotal = d.excise_total; useLeftovers = !!d.use_leftovers; roundingMode = d.cash_rounding; taxes = d.taxes || [];
   setGroups(d.groups || []);
   renderPending(d.pending);
@@ -3587,7 +3917,7 @@ function renderSearch() {
   const item = (g, depth) => `
     <div class="item" data-id="${esc(g.id)}"${pad(depth)}>
       <div><b>${esc(g.name)}</b>${pendingBadge(g)}<small>${esc(g.barcode || g.code)}</small></div>
-      <div class="r">${uah(g.price)} ₴<small class="${g.count === 0 ? 'zero' : ''}">${qtyStr(g.count, g.is_weight)}</small></div>
+      <div class="r">${uah(g.price)} ₴<small class="${g.count != null && g.count <= 0 ? 'zero' : ''}">${qtyStr(g.count, g.is_weight)}</small></div>
     </div>`;
   $('#results').innerHTML = groupTree(list, searching ? null : posGroup, searching, head, item)
     || '<p class="muted">Нічого не знайдено./p>';
@@ -3596,12 +3926,12 @@ function pendingBadge(g) {
   if (!g.pending) return '';
   if (g.pending_error) return ` <span class="pend err" title="Не вдалося відправити в Checkbox: ${esc(g.pending_error)}">⚠ не відправлено</span>`;
   return g.pending === 'new'
-    ? ' <span class="pend" title="Новий товар; у Checkbox з\'явиться автоматично за кілька секунд">● новий, не в Checkbox</span>'
+    ? ' <span class="pend" title="Новий товар; у Checkbox з\'явиться під час синхронізації">● новий, не в Checkbox</span>'
     : ' <span class="pend" title="Зміни ще не відправлені в Checkbox">● змінено локально</span>';
 }
 // швидкі фільтри за кліком на показник: нульовий залишок, без податку
 const GOODS_QUICK = {
-  zero: { test: g => g.count === 0, label: '📉 Нульовий залишок' },
+  zero: { test: g => g.count != null && g.count <= 0, label: '📉 Нульовий або мінусовий залишок' },
   notax: { test: g => !(g.tax_codes || []).length, label: '⚠ Без податкової ставки' },
 };
 let goodsQuick = null;
@@ -3648,7 +3978,7 @@ function renderGoodsTable() {
       <td class="num">${uah(g.price)}</td>
       <td class="num ${g.cost != null && g.cost > g.price ? 'zero' : ''}" title="${g.cost != null && g.cost > 0 ? `націнка ${((g.price - g.cost) / g.cost * 100).toFixed(1)}%` : ''}">${g.cost != null ? uah(g.cost) : '<span class="muted">—</span>'}</td>
       <td>${g.supplier ? esc(g.supplier) : '<span class="muted">—</span>'}</td>
-      <td class="num ${g.count === 0 ? 'zero' : ''}">${qtyStr(g.count, g.is_weight)}</td></tr>`;
+      <td class="num ${g.count != null && g.count <= 0 ? 'zero' : ''}">${qtyStr(g.count, g.is_weight)}</td></tr>`;
   $('#goodsTable').innerHTML = groupTree(list, filtering ? null : (gsel || null), filtering, head, item)
     || '<tr><td colspan="9" class="muted">Нічого не знайдено</td></tr>';
 }
@@ -3760,7 +4090,7 @@ function tilesHtml(cur, q, opts) {
       ${inCart ? `<span class="incart">${esc(inCart)}</span>` : ''}${dot}${picHtml('good', g.code) || goodIcon(g)}
       <span class="tn">${esc(g.name)}</span>
       ${searching && g.group_path && g.group_path.length ? `<span class="tg">📁 ${esc(g.group_path.join(' / '))}</span>` : ''}
-      <span class="tp">${uah(g.price)} ₴</span><span class="ts ${g.count === 0 ? 'zero' : ''}">${g.count != null ? qtyStr(g.count, g.is_weight) : (g.is_weight ? 'кг' : 'шт')}</span></div>`;
+      <span class="tp">${uah(g.price)} ₴</span><span class="ts ${g.count != null && g.count <= 0 ? 'zero' : ''}">${g.count != null ? qtyStr(g.count, g.is_weight) : (g.is_weight ? 'кг' : 'шт')}</span></div>`;
   };
   if (searching) return goods.filter(g => (!q.trim() || match(g, q)) && (!opts.only || opts.only(g)))
     .sort(byName).slice(0, 500).map(tileGood).join('');
@@ -4011,8 +4341,8 @@ function openGood(g) {
       <span class="tax">${esc(t.symbol || t.code)}</span> ${esc(t.label)}</label>`).join('')
     : '<span class="muted">Довідник ставок порожній — оновіть ставки в «Товари → Податкові ставки»</span>';
   $('#gNote').textContent = (g && g.pending !== 'new')
-    ? 'Код змінити не можна: Checkbox розпізнає товари за кодом. Зміни підуть у Checkbox автоматично за кілька секунд.'
-    : 'Товар одразу можна продавати; у Checkbox він з\'явиться автоматично за кілька секунд.';
+    ? 'Код змінити не можна: Checkbox розпізнає товари за кодом. Зміни підуть у Checkbox під час синхронізації (PUT /goods).'
+    : 'Товар одразу можна продавати; у Checkbox він з\'явиться під час синхронізації.';
   $('#gGroupWrap').style.display = groupList.length ? '' : 'none';
   $('#gGroup').innerHTML = groupOptions(new Set(), g ? g.group_id : null, '— без групи —');
   // залишок: cb — залишок у Checkbox (без локальної правки), g.count — у касі (з правкою)
@@ -4126,7 +4456,7 @@ function renderSupply(hotId) {
 function supplyAdd(g, opts) {
   const doc = curDoc(), out = stockMode === 'out';
   if (out && g.count == null) { beep(false); return spHint(`«${g.name}»: залишок не ведеться — списувати нічого`, 'bad'); }
-  if (out && g.pending === 'new') { beep(false); return spHint(`«${g.name}» ще не в Checkbox — зачекайте кілька секунд`, 'bad'); }
+  if (out && g.pending === 'new') { beep(false); return spHint(`«${g.name}» ще не в Checkbox — спершу синхронізуйте`, 'bad'); }
   let l = doc.lines.find(x => x.id === g.id);
   if (l) {
     if (!g.is_weight) l.qty = (l.qty || 0) + 1000;
@@ -4318,12 +4648,12 @@ $('#spPost').onclick = e => busy(e.target, async () => {
   const bad = supply.lines.find(l => !l.qty);
   if (bad) { const g = goods.find(x => x.id === bad.id); toast(`Вкажіть кількість: ${g ? g.name : ''}`, true); return; }
   const n = supply.lines.length;
-  if (!(await ask(`Провести поставку: ${n} позицій? Залишки збільшаться в касі й одразу підуть у Checkbox.`, { title: 'Провести поставку', ok: 'Провести' }))) return;
+  if (!(await ask(`Провести поставку: ${n} позицій? Залишки збільшаться в касі` + (goodsMode === 'checkbox' ? ' й одразу підуть у Checkbox.' : '.'), { title: 'Провести поставку', ok: 'Провести' }))) return;
   const r = await api('/api/supply/post', { supplier: supply.supplier, doc_no: supply.doc,
     lines: supply.lines.map(l => ({ id: l.id, qty: l.qty, cost: l.cost })) });
   supply = { supplier: supply.supplier, doc: '', lines: [] }; saveSupply();
-  toast(r.sent ? `Поставку проведено: ${r.positions} позицій на ${uah(r.total_cost)} ₴ — залишки в Checkbox оновлено`
-               : `Поставку проведено в касі (${r.positions} позицій), але в Checkbox не відправлено: ${r.error}. Каса повторить сама.`, !r.sent);
+  toast(r.sent ? `Поставку проведено: ${r.positions} позицій на ${uah(r.total_cost)} ₴ — ` + (r.local ? (goodsMode === 'cloud' ? 'залишки оновлено, в онлайн-базу піде у фоні' : 'залишки оновлено') : 'залишки в Checkbox оновлено')
+               : `Поставку проведено в касі (${r.positions} позицій), але в Checkbox не відправлено: ${r.error}. Каса повторить під час синхронізації.`, !r.sent);
   await loadGoods(); renderSupply(); loadStockDocs(); $('#spScan').focus();
 });
 async function postWriteoff() {
@@ -4334,10 +4664,10 @@ async function postWriteoff() {
   const reason = writeoff.reason === 'Інше' ? (writeoff.other || '').trim() : writeoff.reason;
   if (!reason) { toast('Вкажіть причину списання', true); return $('#spReasonOther').focus(); }
   const n = writeoff.lines.length;
-  if (!(await ask(`Списати ${n} позицій (${reason})? Залишки зменшаться в касі й одразу підуть у Checkbox.`, { title: 'Провести списання', ok: 'Списати', danger: true }))) return;
+  if (!(await ask(`Списати ${n} позицій (${reason})? Залишки зменшаться в касі` + (goodsMode === 'checkbox' ? ' й одразу підуть у Checkbox.' : '.'), { title: 'Провести списання', ok: 'Списати', danger: true }))) return;
   const r = await api('/api/writeoff/post', { reason, lines: writeoff.lines.map(l => ({ id: l.id, qty: l.qty })) });
   writeoff = { reason: writeoff.reason, other: '', lines: [] }; saveSupply();
-  toast(r.sent ? `Списано: ${r.positions} позицій — залишки в Checkbox зменшено`
+  toast(r.sent ? `Списано: ${r.positions} позицій — ` + (r.local ? 'залишки зменшено' : 'залишки в Checkbox зменшено')
                : `Списання проведено в касі, але Checkbox його не прийняв: ${r.error}`, !r.sent);
   await loadGoods(); renderSupply(); loadStockDocs(); $('#spScan').focus();
 }
@@ -4374,7 +4704,7 @@ async function loadStockDocs() {
 ['#spFParty', '#spFFrom', '#spFTo'].forEach(id => $(id).onchange = loadStockDocs);
 $('#spFReset').onclick = () => { spFilterReset(); loadStockDocs(); };
 // перегляд проведеного документа
-const DOC_STATUS = { SENT: '✅ Відправлено', PENDING: '⏳ Не відправлено', FAILED: '❌ Не прийнято', LOCAL: '…' };
+const DOC_STATUS = { SENT: '✅ Відправлено', DONE: '✅ Проведено', PENDING: '⏳ Не відправлено', FAILED: '❌ Не прийнято', LOCAL: '…' };
 const DOC_KIND = { IN: '📥 Поставка', OUT: '📤 Списання' };
 let stockDocs = [];
 $('#spDocs').onclick = e => {
@@ -4532,7 +4862,7 @@ $('#goodSave').onclick = async e => {
     }
     $('#goodModal').classList.remove('show');
     toast((editing ? 'Зміни збережено' : 'Товар додано') +
-      ' в касі. У Checkbox вони підуть автоматично за кілька секунд' +
+      ' в касі. У Checkbox вони підуть під час синхронізації (⟳, відкриття або закриття зміни)' +
       (body.stock != null && body.stock !== stockCb ? ', залишок — поставкою.' : '.'));
     editing = null;
     await scanNewSaved(body);
@@ -5104,6 +5434,25 @@ function loadLastPng(img, id, attempt = 0) {
   };
   img.src = pngUrl(id) + (attempt ? '&r=' + attempt : '');
 }
+// Перед чеком: чи вистачає залишку (в онлайн-базі — звірка з хмарою). false — касир скасував;
+// 'ok' — вистачає; 'negative' — касир підтвердив продаж у мінус (body.allow_negative).
+async function askNegative(short, source, error) {
+  const lines = short.map(s => `• ${s.name}: у чеку ${qtyStr(s.want, s.is_weight)}, на залишку ${qtyStr(s.have, s.is_weight)}`).join(String.fromCharCode(10));
+  const where = source === 'cloud' ? 'за онлайн-базою (інші каси точки могли вже продати)'
+    : 'за даними каси' + (error ? ' — онлайн-базу перевірити не вдалося' : '');
+  return await ask(`Недостатньо залишку ${where}:
+${lines}
+
+Провести чек? Залишок піде в мінус, комірник побачить розбіжність.`,
+                   { title: 'Недостатньо залишку', icon: '⚠️', ok: 'Провести з мінусом', cancel: 'Скасувати', danger: true });
+}
+async function stockGate(items) {
+  let r;
+  try { r = await api('/api/stock/check', { items }); } catch (e) { return 'ok'; }   // каса однаково перевірить сама
+  if (r.source === 'cloud') loadGoods().catch(() => {});                           // свіжі залишки — і в список товарів
+  if (!r.short || !r.short.length) return 'ok';
+  return (await askNegative(r.short, r.source, r.error)) ? 'negative' : false;
+}
 async function pay(type, btn, card, label, opts = {}) {   // повертає true, якщо чек пробито
   if (!cart.length) { toast('Кошик порожній', true); return false; }
   if (!opts.marksChecked && !(await confirmMarks())) return false;
@@ -5124,14 +5473,28 @@ async function pay(type, btn, card, label, opts = {}) {   // повертає tr
       body.received = got;
     }
   }
+  if (opts.terminalRaw || opts.allowNegative) body.allow_negative = true;   // гроші з картки вже списано — чек пробиваємо
+  else {
+    const g = await stockGate(cart);
+    if (!g) return false;
+    if (g === 'negative') body.allow_negative = true;
+  }
   return await busy(btn, async () => {
     let r;
     try {
       r = await api('/api/sell', body);
     } catch (e) {
-      if (e.code !== 'SHIFT_CLOSED' || opts.noShiftPrompt || !(await askOpenShift('пробити чек'))) throw e;
-      if (!(await openShiftNow())) throw e;
-      r = await api('/api/sell', body);
+      if (e.code === 'STOCK_SHORT' && !body.allow_negative) {
+        if (!(await ask(`${e.message}
+
+Провести чек? Залишок піде в мінус.`, { title: 'Недостатньо залишку', icon: '⚠️', ok: 'Провести з мінусом', danger: true }))) return false;
+        body.allow_negative = true;
+        r = await api('/api/sell', body);
+      } else {
+        if (e.code !== 'SHIFT_CLOSED' || opts.noShiftPrompt || !(await askOpenShift('пробити чек'))) throw e;
+        if (!(await openShiftNow())) throw e;
+        r = await api('/api/sell', body);
+      }
     }
     cart = []; cartDisc = null; $('#received').value = ''; $('#phone').value = ''; renderPhone();
     const last = $('#last');
@@ -5172,8 +5535,10 @@ function collectCard() {
   try { localStorage.setItem(CARD_KEY, JSON.stringify(remember)); } catch (e) {}
   return Object.keys(card).length ? card : null;
 }
-$('#payCard').onclick = () => {
-  if (termCfg.enabled && termCfg.device_id) openTermPay(); else openCardModal();
+$('#payCard').onclick = async () => {
+  if (!(termCfg.enabled && termCfg.device_id)) return openCardModal();
+  if (cart.length && !(await stockGate(cart))) return;    // до списання з картки, а не після
+  openTermPay();
 };
 
 // --- оплата через платіжний термінал (POSSrv, WebSocket) ---
@@ -5390,21 +5755,16 @@ $('#last').onclick = async e => {
 
 // --- синхронізація ---
 let pendingCount = 0;
-// правки товарів каса відправляє в Checkbox сама за кілька секунд; тут — лише показ, що ще чекає
-let pendingTimer = null;
-function renderPending(n, err) {
+let goodsMode = 'checkbox';
+function renderPending(n) {
   pendingCount = n || 0;
-  const b = $('#pendingBadge');
-  b.style.display = pendingCount ? '' : 'none';
-  b.textContent = `⏳ Змін до Checkbox: ${pendingCount}`;
-  b.title = err ? `Не вдалося відправити: ${err}. Каса повторить сама.` : 'Правки товарів відправляються в Checkbox автоматично';
-  b.className = 'badge' + (err ? ' warn' : '');
-  clearTimeout(pendingTimer);
-  if (pendingCount) pendingTimer = setTimeout(pollPending, 5000);
-}
-async function pollPending() {
-  try { const r = await api('/api/pending'); const was = pendingCount; renderPending(r.pending, r.error);
-        if (was && !r.pending) loadGoods(); } catch (e) { pendingTimer = setTimeout(pollPending, 15000); }
+  const b = $('#syncBtn'), cloud = goodsMode === 'cloud';
+  b.style.display = goodsMode === 'local' ? 'none' : '';
+  b.textContent = pendingCount && !cloud ? `⟳ Синхронізувати · ${pendingCount}` : '⟳ Синхронізувати';
+  b.title = cloud ? 'Обмін з онлайн-базою: відправити продажі й документи каси, забрати ціни, нові товари, документи складу й залишки'
+    : pendingCount ? `Невідправлених змін товарів: ${pendingCount}. Вони підуть у Checkbox під час синхронізації.`
+    : 'Оновити товари з Checkbox';
+  b.classList.toggle('attn', !!pendingCount && !cloud);
 }
 function syncSummary(s) {      // s — результат синхронізації (кнопка або зміна)
   if (!s) return '';
@@ -5413,6 +5773,23 @@ function syncSummary(s) {      // s — результат синхроніза�
   if (s.push_error) t += ` · ⚠ зміни товарів не відправлено (${s.pending}): ${s.push_error}`;
   return t;
 }
+$('#syncBtn').onclick = e => busy(e.target, async () => {
+  const r = await api('/api/sync', {});
+  await loadGoods();
+  if (r.mode === 'cloud') {
+    const c = r.cloud || {}, parts = [];
+    if (c.moved_to) parts.push(`касу переведено на точку «${c.moved_to}» — товари, ціни й залишки взято з неї`);
+    parts.push(c.sent ? `відправлено ${c.sent}` : 'нового для відправки немає');
+    if (c.goods) parts.push(`оновлено карток ${c.goods}`);
+    if (c.inbox) parts.push(`документів складу ${c.inbox}`);
+    if (c.stock) parts.push(`залишків ${c.stock}`);
+    if (c.queue) parts.push(`⚠ у черзі лишилось ${c.queue}`);
+    return toast('Онлайн-база: ' + parts.join(' · '), !!c.queue_errors);
+  }
+  toast(`Синхронізовано товарів: ${r.count}, ставок: ${r.taxes}` + syncSummary(r) +
+    (r.no_tax.length ? ` · ⚠ без податку: ${r.no_tax.length}` : '') +
+    (r.bad_codes.length ? ` · ⚠ пробіли в коді: ${r.bad_codes.length}` : ''), !!r.push_error);
+});
 
 // --- зміна ---
 let shiftOpen = false;
@@ -5874,6 +6251,9 @@ $('#preSubmit').onclick = async e => {
   if (amount >= cartTotal) { toast('Внесок має бути меншим за суму замовлення — інакше це звичайний продаж', true); return $('#preAmount').focus(); }
   const type = radioVal('preType');
   const body = { items: cart, payment_type: type, amount, note: $('#preNote').value.trim() };
+  const g = await stockGate(cart);
+  if (!g) return;
+  if (g === 'negative') body.allow_negative = true;
   if (cartDisc) body.discount = cartDisc;
   try { const ph = phoneOf('#phone'); if (ph) body.phone = ph; } catch (err) { closePre(); return toast(err.message, true); }
   const done = r => {
@@ -6061,6 +6441,8 @@ async function loadConfig() {
 }
 async function openSettings() {
   const c = await loadConfig();
+  const me = acctData && acctData.accounts.find(a => a.here);
+  $('#settingsAcct').textContent = me && (me.name || me.email) ? '· ' + (me.name || me.email) : '';
   $('#cfgLicense').value = c.license_key;
   $('#cfgLogin').value = c.login;
   $('#cfgPassword').value = ''; $('#cfgPin').value = '';
@@ -6068,6 +6450,7 @@ async function openSettings() {
   $('#cfgPin').placeholder = c.has_pin ? '•••• (збережено)' : '';
   $('#cfgRounding').value = c.cash_rounding;
   setAutoClose(c.auto_close_time || '');
+  renderGoodsMode(c.goods_mode);
   const cl = c.cloud || {};
   $('#cloudUrl').value = cl.url || ''; $('#cloudKey').value = cl.key || ''; $('#cloudEmail').value = cl.email || '';
   $('#cloudPassword').value = ''; $('#cloudPassword').placeholder = cl.has_password ? '•••••••• (збережено)' : '';
@@ -6078,6 +6461,34 @@ async function openSettings() {
   $('#cfgLicense').focus();
 }
 function closeSettings() { $('#settingsModal').classList.remove('show'); }
+// ---- режим обліку товарів ----
+const GOODS_MODE_HINT = {
+  checkbox: 'Довідник і залишки веде Checkbox: правки товарів, поставки й списання каса відправляє туди кнопкою «⟳ Синхронізувати» та при відкритті / закритті зміни.',
+  local: 'Товари й залишки живуть лише в цій касі. Checkbox тільки пробиває чеки; з нього каса бере лише податкові ставки.',
+  cloud: 'Товари, ціни й залишки — в онлайн-базі Supabase (спільній для кас, складу й інтернет-магазину). Checkbox тільки пробиває чеки.',
+};
+function renderGoodsMode(m) {
+  m = m || 'checkbox';
+  $('#goodsModeSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.m === m));
+  $('#goodsModeHint').textContent = GOODS_MODE_HINT[m];
+  $('#cloudBlock').style.display = m === 'cloud' ? '' : 'none';
+}
+$('#goodsModeSeg').onclick = async e => {
+  const b = e.target.closest('button[data-m]'); if (!b || b.classList.contains('on')) return;
+  const m = b.dataset.m, names = { checkbox: 'Checkbox', local: 'Локальна база', cloud: 'Онлайн-база' };
+  if (!(await ask(`Перемкнути облік товарів на «${names[m]}»?\n\n${GOODS_MODE_HINT[m]}` +
+      (m !== 'checkbox' ? '\n\nПоточні товари й залишки каси лишаються — далі їх веде обраний режим.' : '\n\nПри наступній синхронізації каса візьме товари й залишки з Checkbox.'),
+      { title: 'Облік товарів', ok: 'Перемкнути' }))) return;
+  let r;
+  try { r = await api('/api/goods-mode', { mode: m }); }
+  catch (err) {
+    if (!/невідправлені/i.test(err.message) || !(await ask(err.message, { title: 'Облік товарів', ok: 'Перемкнути все одно' }))) return toast(err.message, true);
+    r = await api('/api/goods-mode', { mode: m, force: true });
+  }
+  cfgCache.goods_mode = r.mode; renderGoodsMode(r.mode); await loadGoods();
+  toast(`Облік товарів: ${names[r.mode]}` + (r.mode === 'cloud' ? ' — підключіть онлайн-базу нижче, якщо ще не підключена' : ''));
+  if (r.mode === 'cloud') loadCloudStatus();
+};
 // ---- хмарна база ----
 function renderCloud(st) {
   const who = st.whoami || {}, wh = who.warehouse || {};
@@ -6369,6 +6780,75 @@ async function runUpdate(target) {
   $('#updateHint').textContent = 'Запустіть касу ще раз — оновлення вже встановлено.';
   document.querySelector('#updateOverlay .spin').style.display = 'none';
 }
+// ---- акаунти (профілі) каси ----
+var acctData = null;
+async function loadAcct() {
+  try {
+    acctData = await api('/api/accounts');
+    const me = acctData.accounts.find(a => a.here) || {};
+    $('#acctName').textContent = me.name || me.email || 'Акаунт';
+    $('#acctBtn').title = [me.email, me.role, me.warehouse].filter(Boolean).join(' · ') || 'Акаунти каси';
+  } catch (e) {}
+  return acctData;
+}
+function renderAcct() {
+  const d = acctData || {accounts: []};
+  const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
+  $('#acctList').innerHTML = d.accounts.map(a => `<div class="acct${a.here ? ' here' : ''}" data-email="${esc(a.email)}">
+      <div><b>${esc(a.name || a.email || 'Основна каса (без акаунта)')}</b>
+        <div class="muted" style="font-size:12px">${esc([a.email, a.role, a.warehouse].filter(Boolean).join(' · '))}</div></div>
+      <div class="row" style="gap:6px">${a.here ? '<span class="tag">ця вкладка</span>' : a.url ? `<a class="btn sec small" href="${esc(a.url)}" target="_blank">відкрита · ${esc(a.url.split(':').pop())}</a>` : ''}</div>
+    </div>`).join('') || '<p class="muted">Ще немає акаунтів.</p>';
+  $('#acctList').querySelectorAll('.acct:not(.here)').forEach(el => el.onclick = e => {
+    if (e.target.closest('a')) return;
+    if (el.dataset.email) { $('#acctEmail').value = el.dataset.email; $('#acctPass').value = ''; $('#acctPass').focus(); }
+  });
+  $('#acctCloudBox').style.display = d.cloud && d.cloud.url && d.cloud.key ? 'none' : '';
+}
+function acctMsg(text, bad) {
+  const st = $('#acctStatus');
+  st.style.display = text ? '' : 'none'; st.className = 'status ' + (bad ? 'bad' : 'ok'); st.textContent = text || '';
+}
+$('#acctBtn').onclick = async () => {
+  acctMsg(''); $('#acctPass').value = '';
+  renderAcct(); $('#acctModal').classList.add('show');
+  await loadAcct(); renderAcct();
+  setTimeout(() => $('#acctEmail').focus(), 30);
+};
+$('#acctX').onclick = () => $('#acctModal').classList.remove('show');
+$('#acctModal').addEventListener('click', e => { if (e.target.id === 'acctModal') $('#acctModal').classList.remove('show'); });
+async function acctLogin(mode, btn) {
+  const body = {email: $('#acctEmail').value.trim(), password: $('#acctPass').value, mode,
+                copy_checkbox: $('#acctCopy').checked, url: $('#acctUrl').value.trim(), key: $('#acctKey').value.trim()};
+  if (!body.email || !body.password) return acctMsg('Вкажіть пошту й пароль', true);
+  btn.disabled = true; acctMsg('Входжу…');
+  try {
+    const r = await api('/api/accounts/login', body);
+    $('#acctPass').value = '';
+    const off = r.offline ? ' (без інтернету — за збереженим паролем)' : '';
+    if (r.here) { acctMsg('Це вже акаунт цієї каси' + off); await loadAcct(); renderAcct(); }
+    else if (r.url) { acctMsg(`«${r.name}» уже відкрито: ${r.url}`); window.open(r.url, '_blank'); await loadAcct(); renderAcct(); }
+    else if (r.opened) { acctMsg(`Запускаю касу «${r.name}» поруч — вона відкриється в новій вкладці` + off); setTimeout(async () => { await loadAcct(); renderAcct(); }, 4000); }
+    else if (r.restart) {
+      acctMsg(`Перемикаюся на «${r.name}»…` + off);
+      const before = location.port, t0 = Date.now();
+      await new Promise(res => setTimeout(res, 1500));
+      for (;;) {
+        try {
+          const p = await fetch('/api/ping', {cache: 'no-store'}).then(x => x.json());
+          if (p.profile === r.slug) { location.reload(); return; }
+        } catch (e) {}
+        if (Date.now() - t0 > 60000) { acctMsg('Каса не перезапустилась — запустіть її ще раз', true); break; }
+        await new Promise(res => setTimeout(res, 700));
+      }
+    }
+  } catch (e) { acctMsg(e.message, true); }
+  finally { btn.disabled = false; }
+}
+$('#acctSwitch').onclick = e => acctLogin('switch', e.currentTarget);
+$('#acctOpen').onclick = e => acctLogin('open', e.currentTarget);
+$('#acctPass').addEventListener('keydown', e => { if (e.key === 'Enter') acctLogin('switch', $('#acctSwitch')); });
+setTimeout(loadAcct, 300);
 setTimeout(() => checkUpdates(false), 1500);
 setTimeout(pollJob, 800);   // завантаження могло йти до оновлення сторінки   // у фоні, щоб не гальмувати відкриття каси
 </script>
@@ -6377,20 +6857,47 @@ setTimeout(pollJob, 800);   // завантаження могло йти до �
 """
 
 
-def already_running(port):
-    """True, якщо на порту вже працює наша каса."""
+def ping_port(port, timeout=1):
+    """Відповідь /api/ping нашої каси на порту (dict) або None."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=1) as r:
-            return json.loads(r.read().decode("utf-8")).get("app") == APP_ID
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            return d if isinstance(d, dict) and d.get("app") == APP_ID else None
     except (OSError, ValueError):
+        return None
+
+
+def _same_dir(a, b):
+    try:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    except (TypeError, ValueError):
         return False
+
+
+def already_running(port):
+    """
+    "same" — на порту вже працює ця каса (той самий профіль), "other" — каса іншого профілю, None — не каса.
+    Стара версія без data_dir профілів не знає — це «та сама» лише для основного профілю.
+    """
+    d = ping_port(port)
+    if d is None:
+        return None
+    if not d.get("data_dir"):
+        return "other" if PROFILE else "same"
+    return "same" if _same_dir(d["data_dir"], DATA_DIR) else "other"
 
 
 def candidate_ports():
     ports = []
     try:
+        want = int(os.environ.get("CHECKBOX_PORT") or 0)       # перезапуск з іншим профілем — той самий порт
+        if want in PORT_RANGE:
+            ports.append(want)
+    except ValueError:
+        pass
+    try:
         last = int(PORT_FILE.read_text(encoding="utf-8").strip())
-        if last in PORT_RANGE:
+        if last in PORT_RANGE and last not in ports:
             ports.append(last)
     except (OSError, ValueError):
         pass
@@ -6472,7 +6979,8 @@ def start_tray(url):
         pystray.MenuItem("Вийти", quit_kasa),
     )
     try:
-        icon = pystray.Icon("kasa", _tray_image(Image), f"Каса — {url}", menu)
+        who = profile_label()
+        icon = pystray.Icon("kasa", _tray_image(Image), f"Каса — {who + ' — ' if who else ''}{url}"[:127], menu)
         threading.Thread(target=icon.run, daemon=True, name="tray").start()
     except Exception:  # noqa — без трея каса все одно має працювати
         log.exception("Не вдалося показати значок у треї")
@@ -6497,8 +7005,11 @@ def start_server():
             except OSError:
                 time.sleep(0.5)
     for port in candidate_ports():
-        if already_running(port):
+        running = already_running(port)
+        if running == "same":
             return None, port, busy
+        if running == "other":         # каса іншого профілю — не «зайнятий», просто наступний
+            continue
         try:
             return KasaServer(("127.0.0.1", port), Handler), port, busy
         except OSError:
@@ -6578,6 +7089,189 @@ def update_install(target="stable"):
     return {"installed": version}
 
 
+# ───────────────────────── Акаунти (профілі) ─────────────────────────
+# Кожен акаунт онлайн-бази (пошта + пароль Supabase) — свій профіль: своя папка з config.json, базою, токенами.
+# Основна папка (BASE_DIR) — профіль «» (його пошта — cloud_email у його config.json), інші — BASE_DIR/profiles/<slug>.
+# accounts.json у BASE_DIR: {"current": slug, "accounts": {slug: {name, role, warehouse, salt, hash, last_login}}}.
+# hash — PBKDF2 пароля: щоб увійти без інтернету в акаунт, у який уже входили на цьому ПК.
+
+# з поточного config.json у новий профіль за бажанням копіюємо лише підключення до Checkbox і обладнання
+_NO_COPY = ("cloud_url", "cloud_key", "cloud_email", "cloud_password", "goods_mode")
+
+
+def _read_cfg(folder):
+    try:
+        return json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_cfg(folder, cfg):
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / "config.json.tmp"
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(folder / "config.json")
+
+
+def _profiles():
+    """slug → пошта з config.json профілю (основна папка — завжди)."""
+    out = {"": (_read_cfg(BASE_DIR).get("cloud_email") or "").strip()}
+    root = BASE_DIR / "profiles"
+    if root.is_dir():
+        for d in sorted(root.iterdir()):
+            if d.is_dir() and re.fullmatch(r"[a-z0-9_-]{1,40}", d.name):
+                out[d.name] = (_read_cfg(d).get("cloud_email") or "").strip()
+    return out
+
+
+def profile_label():
+    a = load_accounts()["accounts"].get(PROFILE) or {}
+    return a.get("name") or (APP.api.cfg.get("cloud_email") if APP else "") or ""
+
+
+def _running_profiles():
+    """slug → порт для запущених кас (цього ПК, будь-якого профілю)."""
+    from concurrent.futures import ThreadPoolExecutor
+    ports = [p for p in PORT_RANGE if p != PORT]
+    # разом, а не по черзі: закритий порт у Windows відповідає «відмовою» лише за ~0.5–1 с
+    with ThreadPoolExecutor(len(ports)) as ex:
+        answers = list(ex.map(lambda p: ping_port(p, timeout=1), ports))
+    out = {PROFILE: PORT} if PORT else {}
+    slugs = list(_profiles())
+    for port, d in zip(ports, answers):
+        if d and d.get("data_dir"):
+            for slug in slugs:
+                if _same_dir(d["data_dir"], profile_dir(slug)):
+                    out.setdefault(slug, port)
+    return out
+
+
+def accounts_list():
+    reg = load_accounts()["accounts"]
+    running = _running_profiles()
+    items = []
+    for slug, email in _profiles().items():
+        a = reg.get(slug) or {}
+        email = email or a.get("email") or ""
+        if not email and not a and slug:
+            continue
+        port = running.get(slug)
+        items.append({"slug": slug, "email": email, "name": a.get("name") or "", "role": a.get("role") or "",
+                      "warehouse": a.get("warehouse") or "", "last_login": a.get("last_login"),
+                      "here": slug == PROFILE, "url": f"http://127.0.0.1:{port}" if port else None})
+    cfg = APP.api.cfg
+    return {"current": PROFILE, "accounts": items,
+            "cloud": {"url": cfg.get("cloud_url") or _read_cfg(BASE_DIR).get("cloud_url") or "",
+                      "key": cfg.get("cloud_key") or _read_cfg(BASE_DIR).get("cloud_key") or ""}}
+
+
+def _new_slug(email, taken):
+    base = re.sub(r"[^a-z0-9_-]+", "-", email.split("@")[0].lower()).strip("-")[:30] or "kasa"
+    slug, n = base, 2
+    while slug in taken or (BASE_DIR / "profiles" / slug).exists():
+        slug, n = f"{base}-{n}", n + 1
+    return slug
+
+
+def accounts_login(body):
+    """
+    Вхід за поштою й паролем онлайн-бази. mode: "switch" — ця каса перезапуститься з профілем акаунта
+    (той самий порт), "open" — запустити ще одну касу поруч (свій порт), "check" — лише перевірити.
+    copy_checkbox — новому профілю скопіювати підключення до Checkbox з поточного.
+    """
+    global RESTART_AFTER_STOP, RESTART_ENV
+    email = str(body.get("email") or "").strip().lower()
+    password = str(body.get("password") or "")
+    mode = body.get("mode") or "switch"
+    if not email or not password:
+        raise UserError("Вкажіть пошту й пароль")
+    if mode not in ("switch", "open"):
+        raise UserError("Невідома дія")
+    cfg_now = APP.api.cfg
+    url = kasa_cloud.clean_url(body.get("url") or cfg_now.get("cloud_url") or _read_cfg(BASE_DIR).get("cloud_url"))
+    key = str(body.get("key") or cfg_now.get("cloud_key") or _read_cfg(BASE_DIR).get("cloud_key") or "").strip()
+    if not url or not key:
+        raise UserError("Вкажіть адресу проєкту й ключ онлайн-бази")
+
+    profiles = _profiles()
+    reg = load_accounts()
+    for s_, a_ in reg["accounts"].items():          # пошта з реєстру — якщо config.json профілю недоступний
+        if not profiles.get(s_) and (a_.get("email") or "").lower() and profile_dir(s_).is_dir():
+            profiles[s_] = a_["email"]
+    slug = next((s for s, e in profiles.items() if e and e.lower() == email), None)
+    new = slug is None
+    if new:
+        slug = _new_slug(email, set(profiles) | set(reg["accounts"]))
+    folder = profile_dir(slug)
+    entry = dict(reg["accounts"].get(slug) or {})
+
+    # перевірка пароля в Supabase; без інтернету — за збереженим відбитком
+    client = kasa_cloud.CloudClient(url, key, email, password)
+    client._tok_file = folder / "cloud_token.json"
+    offline = False
+    try:
+        client.sign_in()
+        who = client.rpc("kasa_whoami") or {}
+    except kasa_cloud.CloudError as e:
+        if not e.net_error:
+            raise UserError("Невірна пошта або пароль" if "Вхід" in str(e) else str(e))
+        if not entry.get("hash"):
+            raise UserError(f"Немає зв'язку з онлайн-базою, а без неї в цей акаунт на цьому ПК ще не входили: {e}")
+        if password_hash(password, entry.get("salt"))[1] != entry["hash"]:
+            raise UserError("Немає зв'язку з онлайн-базою, а пароль не збігається з тим, з яким входили на цьому ПК")
+        offline, who = True, {}
+    if not offline and not (who.get("warehouse") or {}).get("id"):
+        role = {"storekeeper": "комірник", "admin": "адміністратор", "shop": "інтернет-магазин"}.get(who.get("role"), who.get("role") or "")
+        raise UserError(f"Акаунт {email}{f' ({role})' if role else ''} не прив'язаний до точки — у касу з ним не увійти. "
+                        "Склад відкривається кнопкою «Склад» у шапці; прив'язати акаунт до точки — у «Склади й каси».")
+    if not offline:
+        folder.mkdir(parents=True, exist_ok=True)          # новий профіль: токен — у його папку
+        try:
+            client._tok_file.write_text(json.dumps(client.token), encoding="utf-8")
+        except OSError:
+            pass
+        entry.update(email=email, name=who.get("name") or email, role=who.get("role") or "",
+                     warehouse=(who.get("warehouse") or {}).get("name") or "")
+        entry["salt"], entry["hash"] = password_hash(password)
+    entry["last_login"] = datetime.now().isoformat(timespec="seconds")
+
+    # config.json профілю
+    cfg = _read_cfg(folder)
+    if not cfg and body.get("copy_checkbox"):
+        cfg = {k: v for k, v in cfg_now.items() if k not in _NO_COPY}
+    if not cfg.get("goods_mode") and slug:
+        cfg["goods_mode"] = "cloud"
+    cfg.update(cloud_url=cfg.get("cloud_url") or url, cloud_key=cfg.get("cloud_key") or key,
+               cloud_email=email, cloud_password=password)
+    if slug == PROFILE:
+        with APP_LOCK:
+            save_config(dict(APP.api.cfg, **{k: cfg[k] for k in ("cloud_url", "cloud_key", "cloud_email", "cloud_password")}))
+            APP.api.cfg.update({k: cfg[k] for k in ("cloud_url", "cloud_key", "cloud_email", "cloud_password")})
+    else:
+        _write_cfg(folder, cfg)
+    reg = load_accounts()               # перечитати: інша каса могла змінити файл
+    reg["accounts"][slug] = entry
+    if mode == "switch":
+        reg["current"] = slug
+    save_accounts(reg)
+    log.info("Вхід в акаунт %s (профіль %s%s%s)", email, slug or "основний", ", без інтернету" if offline else "",
+             ", новий" if new else "")
+    res = {"slug": slug, "name": entry.get("name") or email, "offline": offline, "new": new}
+
+    if slug == PROFILE:
+        return dict(res, here=True)
+    port = _running_profiles().get(slug)
+    if port:                            # цей акаунт уже відкрито в іншій касі — просто перейти до неї
+        return dict(res, url=f"http://127.0.0.1:{port}")
+    if mode == "open":
+        kasa_update.spawn_profile(slug)
+        return dict(res, opened=True)
+    RESTART_ENV = dict(profile_env(slug), CHECKBOX_PORT=str(PORT))
+    RESTART_AFTER_STOP = True
+    threading.Timer(0.5, SERVER.shutdown).start()     # спершу відповісти сторінці
+    return dict(res, restart=True)
+
+
 def notify(message):
     """Повідомлення користувачу: у консоль, а в зібраному exe без консолі — вікном Windows."""
     print(message)
@@ -6616,7 +7310,8 @@ def main():
         pass
 
     log_path = setup_logging()
-    log.info("──── Запуск каси %s, дані: %s", APP_VERSION, CONFIG_PATH.parent)
+    log.info("──── Запуск каси %s, дані: %s%s", APP_VERSION, CONFIG_PATH.parent,
+             f" (профіль {PROFILE})" if PROFILE else "")
     kasa_update.log_temp_state()
     kasa_update.unquarantine()          # Mac: щоб наступні запуски йшли не з тимчасової копії
     threading.Timer(20, kasa_update.cleanup_old_temp).start()   # залишки _MEI… попередніх копій
@@ -6629,7 +7324,6 @@ def main():
     APP = App(CheckboxAPI(cfg), LocalDB(), False,
               "Підключаюся до Checkbox…" if cfg else "Налаштування ще не заповнені")
     APP.cloud.start()                   # хмарна база: фонова відправка черги (якщо налаштована)
-    APP.schedule_push(30)               # правки товарів, що лишились з минулого запуску, — у Checkbox
     try:
         APP.purge_old()                 # прибрати чеки, старші за тиждень
     except Exception:  # noqa — очищення не повинне заважати запуску
@@ -6660,7 +7354,7 @@ def main():
             pass
     SERVER.server_close()
     if RESTART_AFTER_STOP:
-        kasa_update.spawn_restarted()
+        kasa_update.spawn_restarted(extra_env=RESTART_ENV)
         print("\nКасу оновлено — запускаю нову версію…")
         kasa_update.skip_bootloader_cleanup()     # останнім: без вікна «Failed to remove temporary directory»
         return

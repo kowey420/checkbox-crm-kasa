@@ -1,5 +1,5 @@
 -- ============================================================================
---  Хмарна база каси (Supabase / PostgreSQL) — схема v3 (v2: функції складу, вхідні документи каси; v3: редагування картки, ціни точок)
+--  Хмарна база каси (Supabase / PostgreSQL) — схема v6 (v2: функції складу, вхідні документи каси; v3: редагування картки, ціни точок; v4: каса бере довідник із хмари; v5: керування складами й прив'язкою кас; v6: залишок перед чеком, мінусові залишки)
 --  Виконати один раз: Supabase → SQL Editor → New query → вставити весь файл → Run.
 --  Повторний запуск безпечний (CREATE … IF NOT EXISTS / OR REPLACE).
 --
@@ -31,6 +31,9 @@ create table if not exists kasa_profiles (     -- хто це: касир / ск
   name          text,
   created_at    timestamptz not null default now()
 );
+-- v5: касу перевели на іншу точку — звідки й коли (офлайн-чеки попередньої точки ще приймаються туди)
+alter table kasa_profiles add column if not exists prev_warehouse_id uuid references kasa_warehouses(id);
+alter table kasa_profiles add column if not exists warehouse_changed_at timestamptz;
 
 create table if not exists kasa_groups (
   id            uuid primary key default gen_random_uuid(),
@@ -169,7 +172,7 @@ declare p kasa_profiles; w kasa_warehouses;
 begin
   p := kasa_require(array['admin', 'cashier', 'storekeeper', 'shop']);
   select * into w from kasa_warehouses where id = p.warehouse_id;
-  return jsonb_build_object('user_id', p.user_id, 'role', p.role, 'name', p.name, 'schema', 3, 'server_time', now(),
+  return jsonb_build_object('user_id', p.user_id, 'role', p.role, 'name', p.name, 'schema', 6, 'server_time', now(),
     'warehouse', case when w.id is null then null else jsonb_build_object('id', w.id, 'name', w.name, 'kind', w.kind,
                                                                            'fiscal_number', w.fiscal_number) end,
     'warehouses', (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'kind', kind) order by name), '[]')
@@ -199,10 +202,17 @@ begin
             coalesce((g->>'track_stock')::boolean, true), coalesce((g->>'deleted')::boolean, false), now(), p.user_id)
     on conflict (code) do update set
       name = excluded.name, barcodes = excluded.barcodes, uktzed = excluded.uktzed, is_weight = excluded.is_weight,
-      price = excluded.price, tax_codes = excluded.tax_codes,
+      -- каса знає лише «свою» ціну: якщо в точки є окрема ціна, правка каси йде в неї, а не в базову
+      price = case when p.warehouse_id is not null and exists (select 1 from kasa_prices x where x.good_id = k.id
+                                                               and x.warehouse_id = p.warehouse_id)
+                   then k.price else excluded.price end,
+      tax_codes = excluded.tax_codes,
       group_name = case when g ? 'group_name' then excluded.group_name else k.group_name end,
       cost = coalesce(excluded.cost, k.cost), supplier = coalesce(excluded.supplier, k.supplier),
       track_stock = excluded.track_stock, deleted = excluded.deleted, updated_at = now(), updated_by = p.user_id;
+    update kasa_prices x set price = coalesce((g->>'price')::bigint, x.price), updated_at = now()
+     where x.warehouse_id = p.warehouse_id and x.price is distinct from (g->>'price')::bigint
+       and x.good_id = (select id from kasa_goods where code = trim(g->>'code'));
     n := n + 1;
   end loop;
   return jsonb_build_object('saved', n, 'server_time', now());
@@ -216,7 +226,7 @@ language plpgsql security definer set search_path = public as $$
 declare
   p kasa_profiles; did uuid := (doc->>'id')::uuid; kind text := upper(doc->>'kind');
   wh uuid; to_wh uuid; l jsonb; gid uuid; q bigint; cur bigint; at timestamptz;
-  sign int; unknown text[] := '{}'; n int := 0;
+  sign int; unknown text[] := '{}'; n int := 0; neg jsonb := '[]';
 begin
   p := kasa_require(array['admin', 'cashier', 'storekeeper', 'shop']);
   if did is null then raise exception 'Документ без id' using errcode = '22023'; end if;
@@ -225,7 +235,10 @@ begin
   end if;
   wh := coalesce((doc->>'warehouse_id')::uuid, p.warehouse_id);
   if wh is null then raise exception 'Не вказано склад, і в профілі немає точки' using errcode = '22023'; end if;
-  if p.role = 'cashier' and wh <> p.warehouse_id then
+  at := coalesce((doc->>'created_at')::timestamptz, now());
+  -- касу перевели на іншу точку (v5): чеки й документи, створені ще на попередній (офлайн-черга), лягають туди
+  if p.role = 'cashier' and wh is distinct from p.warehouse_id
+     and not (wh = p.prev_warehouse_id and (kind in ('SALE', 'RETURN') or at < p.warehouse_changed_at)) then
     raise exception 'Каса може проводити документи лише своєї точки' using errcode = '42501';
   end if;
   if p.role = 'shop' and kind <> 'ORDER' then
@@ -235,7 +248,6 @@ begin
   if kind = 'TRANSFER' and (to_wh is null or to_wh = wh) then
     raise exception 'Переміщення: потрібен інший склад призначення' using errcode = '22023';
   end if;
-  at := coalesce((doc->>'created_at')::timestamptz, now());
   sign := case kind when 'SUPPLY' then 1 when 'RETURN' then 1 when 'WRITEOFF' then -1 when 'SALE' then -1
                     when 'TRANSFER' then -1 when 'ORDER' then 0 else 0 end;
 
@@ -286,7 +298,18 @@ begin
     raise exception 'Рядки без коду товару: %', array_to_string(unknown, ', ')
       using errcode = '22023';
   end if;
-  return jsonb_build_object('id', did, 'duplicate', false, 'lines', n, 'server_time', now());
+  -- v6: товари документа, що пішли в мінус (чек уже фіскалізовано — не відхиляємо, а позначаємо розбіжність)
+  if sign < 0 or kind = 'INVENTORY' then
+    select coalesce(jsonb_agg(jsonb_build_object('code', g.code, 'name', g.name, 'qty', s.qty) order by g.name), '[]')
+      into neg
+      from kasa_stock s join kasa_goods g on g.id = s.good_id
+     where s.warehouse_id = wh and s.qty < 0
+       and s.good_id in (select m.good_id from kasa_movements m where m.document_id = did);
+    if jsonb_array_length(neg) > 0 then
+      update kasa_documents set meta = meta || jsonb_build_object('negative', neg) where id = did;
+    end if;
+  end if;
+  return jsonb_build_object('id', did, 'duplicate', false, 'lines', n, 'server_time', now(), 'negative', neg);
 end $$;
 
 -- забрати зміни: товари, ціни точки й залишки, змінені після since (null — усе)
@@ -302,8 +325,9 @@ begin
   return jsonb_build_object(
     'server_time', now(),
     'warehouse_id', wh,
-    'goods', (select coalesce(jsonb_agg(to_jsonb(g) - 'updated_by' order by g.code), '[]') from kasa_goods g
-              where since is null or g.updated_at > since),
+    'goods', (select coalesce(jsonb_agg((to_jsonb(g) - 'updated_by') || jsonb_build_object('wh_price', pr.price) order by g.code), '[]')
+              from kasa_goods g left join kasa_prices pr on pr.good_id = g.id and pr.warehouse_id = wh
+              where since is null or g.updated_at > since or pr.updated_at > since),
     'prices', (select coalesce(jsonb_agg(jsonb_build_object('code', g.code, 'price', pr.price)), '[]')
                from kasa_prices pr join kasa_goods g on g.id = pr.good_id
                where pr.warehouse_id = wh and (since is null or pr.updated_at > since)),
@@ -357,7 +381,7 @@ begin
   return (select coalesce(jsonb_agg(x order by x->>'created_at' desc), '[]') from (
     select jsonb_build_object('id', d.id, 'seq', d.seq, 'kind', d.kind, 'status', d.status, 'party', d.party,
              'doc_no', d.doc_no, 'external_id', d.external_id, 'total', d.total, 'lines', d.lines,
-             'created_at', d.created_at, 'posted_at', d.posted_at,
+             'created_at', d.created_at, 'posted_at', d.posted_at, 'meta', d.meta,
              'warehouse_id', d.warehouse_id, 'warehouse', w.name, 'to_warehouse_id', d.to_warehouse_id, 'to_warehouse', tw.name,
              'author', coalesce(pr.name, ''), 'incoming', d.to_warehouse_id = wh) as x
     from kasa_documents d
@@ -470,6 +494,136 @@ begin
 end $$;
 revoke all on function kasa_update_good(jsonb) from public, anon;
 grant execute on function kasa_update_good(jsonb) to authenticated;
+
+-- ============================================================================
+--  v5: склади й точки, прив'язка кас (склад / адміністратор)
+--  Користувача (email + пароль) створюють у Supabase → Authentication → Users; далі все — у клієнті складу.
+-- ============================================================================
+-- склади й точки — усі, разом із вимкненими; скільки користувачів прив'язано й позицій із залишком
+create or replace function kasa_list_warehouses() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  perform kasa_require(array['admin', 'storekeeper']);
+  return (select coalesce(jsonb_agg(jsonb_build_object(
+      'id', w.id, 'name', w.name, 'kind', w.kind, 'fiscal_number', w.fiscal_number, 'active', w.active,
+      'created_at', w.created_at,
+      'users', (select count(*) from kasa_profiles p where p.warehouse_id = w.id),
+      'positions', (select count(*) from kasa_stock s where s.warehouse_id = w.id and s.qty <> 0))
+    order by not w.active, w.name), '[]') from kasa_warehouses w);
+end $$;
+
+-- створити (без id) або змінити склад / точку: {id?, name, kind, fiscal_number?, active?}
+create or replace function kasa_save_warehouse(w jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  wid uuid := nullif(w->>'id', '')::uuid; nm text := trim(coalesce(w->>'name', ''));
+  k text := coalesce(nullif(w->>'kind', ''), 'store'); act boolean := coalesce((w->>'active')::boolean, true);
+  fn text := nullif(trim(coalesce(w->>'fiscal_number', '')), ''); dup text; n int;
+begin
+  perform kasa_require(array['admin', 'storekeeper']);
+  if nm = '' or length(nm) > 100 then raise exception 'Назва складу — від 1 до 100 символів' using errcode = '22023'; end if;
+  if k not in ('store', 'warehouse', 'online') then raise exception 'Невідомий тип складу: %', k using errcode = '22023'; end if;
+  select name into dup from kasa_warehouses where lower(name) = lower(nm) and id is distinct from wid;
+  if dup is not null then raise exception 'Склад «%» уже є', dup using errcode = '22023'; end if;
+  if wid is null then
+    insert into kasa_warehouses(name, kind, fiscal_number, active) values (nm, k, fn, act) returning id into wid;
+    return jsonb_build_object('id', wid, 'created', true);
+  end if;
+  if not exists (select 1 from kasa_warehouses where id = wid) then
+    raise exception 'Склад не знайдено' using errcode = '22023';
+  end if;
+  if not act then
+    select count(*) into n from kasa_profiles where warehouse_id = wid;
+    if n > 0 then
+      raise exception 'До складу прив''язано користувачів: % — спершу переведіть їх на інший склад', n using errcode = '22023';
+    end if;
+  end if;
+  update kasa_warehouses set name = nm, kind = k, fiscal_number = fn, active = act where id = wid;
+  return jsonb_build_object('id', wid, 'created', false);
+end $$;
+
+-- користувачі бази: усі з Authentication (і ті, що ще без профілю) — роль, точка, останній вхід
+create or replace function kasa_list_users() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  perform kasa_require(array['admin', 'storekeeper']);
+  return (select coalesce(jsonb_agg(jsonb_build_object(
+      'user_id', u.id, 'email', u.email, 'role', p.role, 'name', p.name, 'warehouse_id', p.warehouse_id,
+      'warehouse', w.name, 'warehouse_changed_at', p.warehouse_changed_at,
+      'last_sign_in_at', to_jsonb(u)->'last_sign_in_at')
+    order by p.role is null, p.role, coalesce(p.name, u.email::text)), '[]')
+    from auth.users u
+    left join kasa_profiles p on p.user_id = u.id
+    left join kasa_warehouses w on w.id = p.warehouse_id);
+end $$;
+
+-- роль і точка користувача: {user_id, role, warehouse_id, name}; role порожня — забрати доступ (видалити профіль).
+-- Склад (storekeeper) керує лише касами: призначає роль cashier і точку; адміністратор — усім, крім своєї ролі.
+create or replace function kasa_save_profile(prof jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  me kasa_profiles; cur kasa_profiles; uid uuid := nullif(prof->>'user_id', '')::uuid; r text := nullif(prof->>'role', '');
+  wid uuid := nullif(prof->>'warehouse_id', '')::uuid; nm text := nullif(trim(coalesce(prof->>'name', '')), '');
+begin
+  me := kasa_require(array['admin', 'storekeeper']);
+  if uid is null or not exists (select 1 from auth.users where id = uid) then
+    raise exception 'Користувача не знайдено' using errcode = '22023';
+  end if;
+  select * into cur from kasa_profiles where user_id = uid;
+  if uid = me.user_id and r is distinct from me.role then
+    raise exception 'Свою роль змінити не можна' using errcode = '42501';
+  end if;
+  if me.role = 'storekeeper' and ((cur.user_id is not null and cur.role <> 'cashier' and uid <> me.user_id)
+                                  or (r is not null and r <> 'cashier' and uid <> me.user_id)) then
+    raise exception 'Склад може керувати лише касами (роль «каса»)' using errcode = '42501';
+  end if;
+  if r is null then
+    delete from kasa_profiles where user_id = uid;
+    return jsonb_build_object('user_id', uid, 'removed', true);
+  end if;
+  if r not in ('admin', 'cashier', 'storekeeper', 'shop') then
+    raise exception 'Невідома роль: %', r using errcode = '22023';
+  end if;
+  if r = 'cashier' and wid is null then raise exception 'Касі потрібна точка' using errcode = '22023'; end if;
+  if wid is not null and not exists (select 1 from kasa_warehouses where id = wid and active) then
+    raise exception 'Склад не знайдено або його вимкнено' using errcode = '22023';
+  end if;
+  insert into kasa_profiles as k (user_id, role, warehouse_id, name) values (uid, r, wid, nm)
+  on conflict (user_id) do update set
+    role = excluded.role, name = excluded.name, warehouse_id = excluded.warehouse_id,
+    prev_warehouse_id = case when k.warehouse_id is distinct from excluded.warehouse_id then k.warehouse_id
+                             else k.prev_warehouse_id end,
+    warehouse_changed_at = case when k.warehouse_id is distinct from excluded.warehouse_id then now()
+                                else k.warehouse_changed_at end;
+  return jsonb_build_object('user_id', uid, 'removed', false,
+                            'moved', cur.user_id is not null and cur.warehouse_id is distinct from wid);
+end $$;
+
+revoke all on function kasa_list_warehouses() from public, anon;
+revoke all on function kasa_save_warehouse(jsonb) from public, anon;
+revoke all on function kasa_list_users() from public, anon;
+revoke all on function kasa_save_profile(jsonb) from public, anon;
+grant execute on function kasa_list_warehouses() to authenticated;
+grant execute on function kasa_save_warehouse(jsonb) to authenticated;
+grant execute on function kasa_list_users() to authenticated;
+grant execute on function kasa_save_profile(jsonb) to authenticated;
+
+-- ============================================================================
+--  v6: залишок точки перед чеком (лише товари кошика — легкий запит)
+-- ============================================================================
+create or replace function kasa_stock_of(codes text[]) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare p kasa_profiles;
+begin
+  p := kasa_require(array['admin', 'cashier', 'storekeeper']);
+  if p.warehouse_id is null then raise exception 'У профілі немає точки' using errcode = '22023'; end if;
+  return (select coalesce(jsonb_agg(jsonb_build_object('code', g.code, 'qty', coalesce(s.qty, 0))), '[]')
+            from kasa_goods g
+            left join kasa_stock s on s.good_id = g.id and s.warehouse_id = p.warehouse_id
+           where g.code = any(codes) and g.track_stock and not g.deleted);
+end $$;
+revoke all on function kasa_stock_of(text[]) from public, anon;
+grant execute on function kasa_stock_of(text[]) to authenticated;
 
 -- доступ до функцій: лише вхід користувача (не анонімний ключ)
 revoke all on function kasa_whoami() from public, anon;

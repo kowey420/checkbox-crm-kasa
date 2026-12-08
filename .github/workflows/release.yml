@@ -2,7 +2,8 @@
 # Як випустити: змінити APP_VERSION у checkbox_app.py (напр. "1.1.0"), закомітити й надіслати, далі
 #   - або на GitHub: Actions → «Випуск» → Run workflow (тег v1.1.0 створиться сам),
 #   - або тегом: git tag v1.1.0 && git push origin v1.1.0
-# GitHub збере Kasa.exe (Windows), Kasa-mac.zip, kasa-py.zip і SHA256SUMS.txt та опублікує випуск.
+# GitHub збере Kasa-win.zip (Windows папкою), Kasa.exe (той самий код одним файлом — для оновлення кас до 1.8.0.0),
+# Kasa-mac.zip, kasa-py.zip і SHA256SUMS.txt та опублікує випуск.
 # Каси з налаштованим оновленням побачать банер «Доступна нова версія».
 
 name: Випуск
@@ -58,15 +59,33 @@ jobs:
           python-version: "3.11"
       - name: Залежності
         run: pip install "pyinstaller>=6.9" certifi pystray pillow
-      - name: Зібрати Kasa.exe
+      - name: Зібрати Kasa.exe (один файл — для оновлення старих кас)
         run: >
           pyinstaller --noconfirm --clean --onefile --noconsole --name Kasa --icon kasa.ico
           --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32
           --collect-data certifi --add-data "kasa.ico;." --add-data "sklad/index.html;sklad" checkbox_web.py
+      - name: Зібрати папку Kasa (Kasa.exe + _internal) → Kasa-win.zip
+        run: |
+          pyinstaller --noconfirm --clean --onedir --noconsole --name Kasa --icon kasa.ico --distpath dist-dir --workpath build-dir --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32 --collect-data certifi --add-data "kasa.ico;." --add-data "sklad/index.html;sklad" checkbox_web.py
+          python -c "import os, zipfile; z = zipfile.ZipFile('dist/Kasa-win.zip', 'w', zipfile.ZIP_DEFLATED); [z.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), 'dist-dir')) for r, _, fs in os.walk('dist-dir/Kasa') for f in fs]; z.close(); print('Kasa-win.zip:', len(z.namelist()), 'files')"
+      - name: Збірка папкою запускається
+        shell: pwsh
+        run: |
+          $env:CHECKBOX_DATA_DIR = "$env:RUNNER_TEMP\kasa-smoke"; $env:CHECKBOX_NO_BROWSER = "1"; $env:CHECKBOX_PORT = "8017"
+          $p = Start-Process -FilePath dist-dir\Kasa\Kasa.exe -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) {
+            Start-Sleep -Seconds 1
+            try { $r = Invoke-RestMethod http://127.0.0.1:8017/api/ping -TimeoutSec 2; $ok = $true; $r | ConvertTo-Json -Compress } catch {}
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { Get-Content "$env:CHECKBOX_DATA_DIR\logs\kasa.log" -ErrorAction SilentlyContinue; throw 'Kasa.exe (папкою) не відповів на /api/ping' }
       - uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: dist/Kasa.exe
+          path: |
+            dist/Kasa.exe
+            dist/Kasa-win.zip
 
   mac-and-py:
     needs: check-version
@@ -110,13 +129,14 @@ jobs:
       - name: Контрольні суми
         run: |
           cd out
-          sha256sum Kasa.exe Kasa-mac.zip kasa-py.zip > SHA256SUMS.txt
+          sha256sum Kasa-win.zip Kasa.exe Kasa-mac.zip kasa-py.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.check-version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: |
+            out/Kasa-win.zip
             out/Kasa.exe
             out/Kasa-mac.zip
             out/kasa-py.zip

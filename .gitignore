@@ -1,6 +1,7 @@
 # Дані конкретної каси — ніколи не в репозиторій
 config.json
 token.json
+cloud_token.json
 images/
 *.db
 *.db-journal
@@ -15,6 +16,9 @@ build/
 dist/
 *.spec
 Kasa.exe
+/Kasa/
+build-dir/
+dist-dir/
 *.new.exe
 *.old.exe
 mac/dist/
@@ -30,3 +34,8 @@ __pycache__/
 checkbox_товари_*.csv
 .DS_Store
 Thumbs.db
+
+# Лише для розробки
+tools/
+Запустити dev-касу.bat
+Запустити dev Kasa.exe.bat

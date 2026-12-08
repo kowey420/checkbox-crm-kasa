@@ -169,14 +169,17 @@ def _err_text(r):
 class CloudSync:
     """Фонова відправка черги. Усі звертання до checkbox.db — під lock (як і решта каси)."""
 
-    def __init__(self, db, lock, get_config, on_inbox=None):
+    def __init__(self, db, lock, get_config, on_inbox=None, on_goods=None, on_stock=None):
         self.db, self.lock, self.get_config = db, lock, get_config
+        self.on_stock = on_stock          # залишки точки з хмари (абсолютні) → у касу (App.apply_cloud_stock)
+        self.on_goods = on_goods          # застосувати в касі картки, змінені в хмарі (App.apply_cloud_goods)
         self.on_inbox = on_inbox          # провести в касі документ складу для цієї точки (App.apply_cloud_doc)
         self.client = None
         self._wake = threading.Event()
         self._stop = False
         self.state = {"ok": None, "error": None, "last_push": None, "whoami": None, "pushing": False}
         self.thread = None
+        self.sent_count = 0               # скільки записів черги прийняла хмара (для підсумку синхронізації)
 
     # ---- налаштування ----
     def _client(self):
@@ -189,7 +192,8 @@ class CloudSync:
 
     @property
     def enabled(self):
-        return self._client().configured
+        """Хмара працює лише в режимі обліку «Онлайн-база» і з заповненими налаштуваннями."""
+        return self.get_config().get("goods_mode") == "cloud" and self._client().configured
 
     def start(self):
         if self.thread is None:
@@ -208,11 +212,17 @@ class CloudSync:
         time.sleep(5)
         while not self._stop:
             try:
+                if self.enabled and self.db.meta("cloud_enabled") is None:
+                    # налаштування є (напр. config.json перенесли на інший ПК чи в нову папку), а база каси нова —
+                    # підключаємося самі: перевірка, довідник і початкові залишки точки
+                    try:
+                        self.test()
+                        log.info("Хмарна база: підключено автоматично за налаштуваннями з config.json")
+                    except CloudError as e:
+                        self.state.update(ok=False, error=str(e))
+                        log.warning("Хмарна база: автоматичне підключення не вдалося: %s", e)
                 if self.enabled and self.db.meta("cloud_enabled") == "1":
-                    with self.lock:
-                        self.queue_changed_goods()       # зміни довідника (з Checkbox і з картки)
-                    self.push()
-                    self.pull_inbox()
+                    self.push()                          # у фоні — лише відправка черги (мережа поза блокуванням)
             except Exception as e:                    # noqa — потік не має падати
                 log.exception("Хмарна база: помилка фонової відправки: %s", e)
             self._wake.wait(PUSH_EVERY)
@@ -226,28 +236,89 @@ class CloudSync:
         c.token = None
         who = c.rpc("kasa_whoami")
         self.state.update(whoami=who, ok=True, error=None)
-        with self.lock:
-            self.db.set_meta("cloud_enabled", "1")
-            self.ensure_initial(who)
+        wh = (who.get("warehouse") or {}).get("id")
+        prev = self.db.meta("cloud_initial_wh")
+        if wh and prev and prev != wh:
+            self.reattach(who)
+            with self.lock:
+                self.db.set_meta("cloud_enabled", "1")
+        elif wh and prev != wh:
+            # перше підключення до точки: хмара — головна для карток, що в ній уже є (ціни складу не перетираємо),
+            # тож спершу забираємо її довідник у касу, а надсилаємо лише товари, яких у хмарі ще немає
+            r = c.rpc("kasa_pull", {"since": None}) or {}
+            cloud = [g for g in r.get("goods") or [] if not g.get("deleted")]
+            if self.on_goods and cloud:
+                self.on_goods(cloud)                       # сам бере lock
+            codes = {str(g.get("code") or "").strip() for g in cloud}
+            stock = r.get("stock") or []
+            if stock and self.on_stock:                    # точка вже має залишки в хмарі — беремо їх, не перетираємо
+                self.on_stock(stock)
+            with self.lock:
+                self.mark_goods_sent([g for g in self.db.all_goods_for_cloud() if str(g.get("code") or "").strip() in codes])
+                if r.get("server_time"):
+                    self.db.set_meta("cloud_goods_since", r["server_time"])
+                self.db.set_meta("cloud_enabled", "1")
+                self.ensure_initial(who, send_stock=not stock)
+            if self.db.meta("cloud_inbox_seq") is None:
+                self.pull_inbox()                           # відлік документів складу — з моменту підключення
+        else:
+            with self.lock:
+                self.db.set_meta("cloud_enabled", "1")
         self.wake()
         return who
 
-    def ensure_initial(self, who):
+    def check_point(self):
+        """
+        Чи не перевели касу на іншу точку (склад / адмін у «Склади й каси»). Перевіряється на кожну синхронізацію:
+        один запит kasa_whoami. Якщо переведено — reattach (підсумок у state["moved"]).
+        """
+        who = self._client().rpc("kasa_whoami")
+        self.state.update(whoami=who, ok=True, error=None)
+        w = who.get("warehouse") or {}
+        if not w.get("id"):
+            raise CloudError("Касі не призначено точку — оберіть її в клієнті складу («Склади й каси»)", fatal=True)
+        prev = self.db.meta("cloud_initial_wh")
+        if prev and prev != w["id"]:
+            self.reattach(who)
+
+    def reattach(self, who):
+        """
+        Касу перевели на іншу точку. Спершу — своя черга (чеки й документи з попередньої точки підуть туди: у них
+        записано склад). Потім з хмари — довідник з цінами нової точки й її залишки повністю (товари, яких там
+        немає, — 0). Початкові залишки каси на нову точку не шлемо: вони лишились на попередній.
+        Документи складу — відлік заново з поточного моменту (усе попереднє вже в залишках точки).
+        """
+        new = who["warehouse"]["id"]
+        old = self.db.meta("cloud_initial_wh")
+        self.push()
+        with self.lock:
+            self.db.set_meta("cloud_goods_since", None)
+        changed, stock = self.pull_goods() or (0, [])
+        n = self.on_stock(stock, full=True) if self.on_stock else 0
+        with self.lock:
+            self.db.set_meta("cloud_initial_wh", new)
+            self.db.set_meta("cloud_inbox_seq", None)
+        self.pull_inbox()                                  # лише запам'ятати, де кінець (baseline)
+        self.state["moved"] = {"to": who["warehouse"].get("name") or "?", "goods": changed, "stock": n}
+        log.info("Хмарна база: касу переведено на точку «%s» (%s → %s): карток %d, залишків %d",
+                 who["warehouse"].get("name"), old, new, changed, n)
+
+    def ensure_initial(self, who, send_stock=True):
         """Перше підключення каси до точки: увесь довідник і початкові залишки — у чергу (один раз на точку)."""
         wh = (who.get("warehouse") or {}).get("id")
         if not wh or self.db.meta("cloud_initial_wh") == wh:
             return
         goods = self.db.all_goods_for_cloud()
-        self.queue_changed_goods(force=True)
+        self.queue_changed_goods(force=True)          # лише ті, яких у хмарі ще немає (решту позначено надісланими)
         lines = [{"code": g["code"], "name": g["name"], "qty": int(g["count"]), "is_weight": bool(g["is_weight"])}
-                 for g in goods if g.get("count") is not None and str(g.get("code") or "").strip()]
+                 for g in goods if g.get("count") is not None and str(g.get("code") or "").strip()] if send_stock else []
         if lines:
             self.db.cloud_enqueue("doc", doc_id(self.db.device_id(), "initial", wh), {
                 "id": doc_id(self.db.device_id(), "initial", wh), "kind": "INVENTORY", "party": "Початкові залишки з каси",
                 "lines": lines, "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 "device": self.db.device_id()})
         self.db.set_meta("cloud_initial_wh", wh)
-        log.info("Хмарна база: у черзі довідник (%d товарів) і початкові залишки точки (%d позицій)", len(goods), len(lines))
+        log.info("Хмарна база: початкові залишки точки (%d позицій) — у черзі; товарів у касі %d", len(lines), len(goods))
 
     def queue_changed_goods(self, force=False):
         """Товари, змінені після останньої відправки (порівняння відбитків) — у чергу."""
@@ -288,18 +359,125 @@ class CloudSync:
                     continue
                 with self.lock:
                     self.db.cloud_done(part, goods=True)
+                self.sent_count += len(part)
             for i in (i for i in items if i["kind"] == "doc"):
                 try:
-                    c.rpc("kasa_post_document", {"doc": i["payload"]})
+                    res = c.rpc("kasa_post_document", {"doc": i["payload"]}) or {}
+                    neg = res.get("negative") or []
+                    if neg:
+                        log.warning("Хмарна база: після документа %s мінусовий залишок — %s", i["payload"].get("kind"),
+                                    ", ".join(f"{n.get('name')} ({(n.get('qty') or 0) / 1000:g})" for n in neg))
                 except CloudError as e:
                     if not self._failed([i], e):
                         return
                     continue
                 with self.lock:
                     self.db.cloud_done([i])
+                self.sent_count += 1
             self.state.update(ok=True, error=None, last_push=datetime.now().isoformat(timespec="seconds"))
         finally:
             self.state["pushing"] = False
+
+    def pending_stock(self):
+        """
+        Документи в черзі, яких хмара ще не бачила: code → зміна залишку точки (у тисячних).
+        Коди з неперевірною зміною (INVENTORY — фактичний залишок) — у другому наборі: їх із хмарою не звіряємо.
+        """
+        sign = {"SALE": -1, "WRITEOFF": -1, "TRANSFER": -1, "RETURN": 1, "SUPPLY": 1}
+        wh = self.db.meta("cloud_initial_wh")
+        delta, skip = {}, set()
+        for i in self.db.cloud_outbox(limit=100000):
+            d = i["payload"] if i["kind"] == "doc" else None
+            if not d or (d.get("warehouse_id") and wh and d["warehouse_id"] != wh):
+                continue
+            k = str(d.get("kind") or "").upper()
+            for ln in d.get("lines") or []:
+                code = str(ln.get("code") or "").strip()
+                if not code:
+                    continue
+                if k == "INVENTORY":
+                    skip.add(code)
+                elif k in sign:
+                    delta[code] = delta.get(code, 0) + sign[k] * int(ln.get("qty") or 0)
+        return delta, skip
+
+    def stock_of(self, codes, timeout=3):
+        """Поточний залишок точки в хмарі для цих кодів (з урахуванням ще не відправленої черги каси)."""
+        with self.lock:
+            delta, skip = self.pending_stock()
+        rows = self._client().rpc("kasa_stock_of", {"codes": list(codes)}, timeout=timeout) or []
+        return {str(r["code"]).strip(): int(r.get("qty") or 0) + delta.get(str(r["code"]).strip(), 0)
+                for r in rows if str(r.get("code") or "").strip() not in skip}
+
+    # ---- довідник із хмари: ціни, назви, штрихкоди, нові товари ----
+    def pull_goods(self):
+        """
+        Картки, змінені в хмарі після попереднього разу (склад, адмін, інша каса), — у касу й далі в Checkbox.
+        Перший раз — увесь довідник (застосовуються лише відмінності). Товари, правка яких ще в черзі каси, не
+        чіпаємо: спершу піде правка каси, а її результат повернеться наступним разом.
+        """
+        if not self.on_goods:
+            return
+        since = self.db.meta("cloud_goods_since")
+        try:
+            r = self._client().rpc("kasa_pull", {"since": since}) or {}
+        except CloudError as e:
+            if "немає функцій" in str(e):
+                self.state["schema_old"] = True
+                return
+            raise
+        goods = r.get("goods") or []
+        changed = 0
+        if goods:
+            with self.lock:
+                queued = {i["id"][6:] for i in self.db.cloud_outbox(5000) if i["kind"] == "goods"}
+            changed = self.on_goods([g for g in goods if str(g.get("code") or "").strip() not in queued])
+            if changed:
+                log.info("Хмарна база: змінених карток застосовано в касі — %d", changed)
+        if r.get("server_time"):
+            with self.lock:
+                self.db.set_meta("cloud_goods_since", r["server_time"])
+        return changed, r.get("stock") or []
+
+    def sync_now(self):
+        """
+        Кнопка «Синхронізувати» (режим «Онлайн-база»): черга каси → хмара; з хмари — картки й ціни, документи
+        складу для цієї точки й залишки точки. Мережа — поза блокуванням каси: продаж не чекає.
+        """
+        sent0 = self.sent_count
+        self.state["moved"] = None
+        if self.db.meta("cloud_enabled") != "1":
+            self.test()                                    # сам переведе касу, якщо точку змінили
+        else:
+            self.check_point()
+        moved = self.state.get("moved") or {}
+        with self.lock:
+            self.queue_changed_goods()
+        self.push()
+        with self.lock:
+            left = self.db.cloud_queue_stats()
+        if self.state.get("ok") is False and left["queue"]:
+            raise CloudError(self.state.get("error") or "не вдалося відправити чергу", net_error=True)
+        goods, stock = self.pull_goods() or (0, [])
+        inbox = self.pull_inbox() or 0
+        st = 0
+        if self.on_stock and stock and not left["queue_docs"]:     # свої документи ще не в хмарі — залишки не чіпаємо
+            st = self.on_stock(stock)
+        res = {"sent": self.sent_count - sent0, "goods": goods + moved.get("goods", 0), "inbox": inbox,
+               "stock": st + moved.get("stock", 0), "queue": left["queue"], "queue_errors": left["queue_errors"],
+               "moved_to": moved.get("to")}
+        log.info("Синхронізація з онлайн-базою: %s", res)
+        return res
+
+    def mark_goods_sent(self, goods_rows):
+        """Після застосування хмарних карток — запам'ятати їх як надіслані, щоб не відсилати назад те саме."""
+        for g in goods_rows:
+            p = good_payload(g)
+            if p["code"]:
+                h = hashlib.sha1(json.dumps(p, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                self.db.con.execute("INSERT OR REPLACE INTO cloud_goods_sent VALUES (?,?,?)",
+                                    (p["code"], h, datetime.now().isoformat(timespec="seconds")))
+        self.db.con.commit()
 
     # ---- вхідні: документи складу для цієї точки ----
     def pull_inbox(self):
@@ -338,6 +516,7 @@ class CloudSync:
             log.info("Хмарна база: документи складу — відлік із №%d (попередні враховано в початкових залишках)", after)
         elif applied:
             log.info("Хмарна база: проведено документів складу для цієї точки — %d", applied)
+        return applied
 
     def _failed(self, items, e):
         """True — пропустити ці записи й іти далі; False — зупинити цей прохід (немає зв'язку)."""
