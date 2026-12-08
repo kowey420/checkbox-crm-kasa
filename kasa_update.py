@@ -35,8 +35,8 @@ API = os.environ.get("CHECKBOX_UPDATE_API", "https://api.github.com").rstrip("/"
 PY_ASSET, EXE_ASSET, SUMS_ASSET = "kasa-py.zip", "Kasa.exe", "SHA256SUMS.txt"
 DIR_ASSET = "Kasa-win.zip"
 ASSETS = {"exe": EXE_ASSET, "dir": DIR_ASSET, "py": PY_ASSET}
-PY_FILES = ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py")
-EXTRA_FILES = ("kasa.ico", "config.example.json", "Запустити касу.bat", "Запустити касу.command")
+PY_FILES = ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py")   # обов'язкові; решта .py з архіву — теж
+EXTRA_FILES = ("kasa.ico", "config.example.json", "Запустити касу.bat", "Запустити касу.command", "sklad/index.html")
 CHECK_TTL = 6 * 3600          # як часто звертатися до GitHub (обмеження — 60 запитів на годину з однієї адреси)
 
 
@@ -247,7 +247,7 @@ def _release_from_tag(tag):
     tag = str(tag)
     base = f"{WEB}/{repo()}/releases/download/{urllib.parse.quote(tag)}"
     return {"tag_name": tag, "html_url": f"{WEB}/{repo()}/releases/tag/{urllib.parse.quote(tag)}", "body": "",
-            "assets": [{"name": n, "browser_download_url": f"{base}/{n}"} for n in (EXE_ASSET, PY_ASSET, SUMS_ASSET)],
+            "assets": [{"name": n, "browser_download_url": f"{base}/{n}"} for n in (DIR_ASSET, EXE_ASSET, PY_ASSET, SUMS_ASSET)],
             "_via": "web"}
 
 
@@ -347,20 +347,65 @@ def _download_verified(assets, name):
     return data
 
 
+def _py_files(z):
+    """
+    Файли .py-версії з kasa-py.zip: обов'язкові PY_FILES, усі інші .py з кореня архіву (нові модулі —
+    kasa_cloud.py, kasa_window.py… — без зміни цього списку) і EXTRA_FILES (зокрема sklad/index.html).
+    """
+    all_names = [n for n in z.namelist() if not n.endswith("/")]
+    by_name = {Path(n).name: n for n in all_names if "/" not in n.strip("/")}
+    missing = [f for f in PY_FILES if f not in by_name]
+    if missing:
+        raise UpdateError(f"У {PY_ASSET} немає файлів: {', '.join(missing)}")
+    wanted = list(PY_FILES) + sorted(f for f in by_name if f.endswith(".py") and f not in PY_FILES) + list(EXTRA_FILES)
+    files = {}
+    for f in wanted:
+        src = f if f in all_names else by_name.get(f)
+        if src:
+            files[f] = z.read(src)
+    return files
+
+
+def heal_missing(reason=""):
+    """
+    Каси .py / Каса.app до 1.8.0.2 при оновленні копіювали лише 4 файли (checkbox_app, checkbox_web, goods_csv,
+    kasa_update) — без kasa_cloud.py, нових модулів і сторінки складу, і нова версія не запускалась.
+    Докачуємо kasa-py.zip саме цієї версії (з перевіркою SHA256SUMS) і дописуємо файли, яких бракує. Наявні не чіпаємо.
+    """
+    if getattr(sys, "frozen", False):
+        raise UpdateError(f"У збірці бракує модуля: {reason}")
+    target = install_dir()
+    tag = urllib.parse.quote("v" + APP_VERSION)
+    base = f"{WEB}/{repo()}/releases/download/{tag}"
+    log.warning("Бракує файлів каси (%s) — докачую їх з %s/%s", reason, base, PY_ASSET)
+    data = _download_verified({PY_ASSET: f"{base}/{PY_ASSET}", SUMS_ASSET: f"{base}/{SUMS_ASSET}"}, PY_ASSET)
+    try:
+        files = _py_files(zipfile.ZipFile(io.BytesIO(data)))
+    except zipfile.BadZipFile:
+        raise UpdateError(f"{PY_ASSET} пошкоджено")
+    added = []
+    for f, content in files.items():
+        dest = target / f
+        if dest.exists():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".new")
+        tmp.write_bytes(content)
+        os.replace(tmp, dest)
+        added.append(f)
+    log.info("Докачано файли каси: %s", ", ".join(added) or "—")
+    return added
+
+
 def _install_py(data):
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
         raise UpdateError(f"{PY_ASSET} пошкоджено")
-    names = {Path(n).name: n for n in z.namelist() if not n.endswith("/")}
-    missing = [f for f in PY_FILES if f not in names]
-    if missing:
-        raise UpdateError(f"У {PY_ASSET} немає файлів: {', '.join(missing)}")
-    files = {}
-    for f in PY_FILES + EXTRA_FILES:
-        if f in names:
-            files[f] = z.read(names[f])
-    for f in PY_FILES:                      # нова версія має хоча б компілюватися
+    files = _py_files(z)
+    for f in files:                         # нова версія має хоча б компілюватися
+        if not f.endswith(".py"):
+            continue
         try:
             compile(files[f].decode("utf-8"), f, "exec")
         except (SyntaxError, UnicodeDecodeError) as e:
@@ -373,8 +418,10 @@ def _install_py(data):
         backup.mkdir(parents=True, exist_ok=True)
         for f in files:
             if (target / f).exists():
+                (backup / f).parent.mkdir(parents=True, exist_ok=True)
                 (backup / f).write_bytes((target / f).read_bytes())
         for f, content in files.items():
+            (target / f).parent.mkdir(parents=True, exist_ok=True)
             tmp = target / (f + ".new")
             tmp.write_bytes(content)
             os.replace(tmp, target / f)
@@ -648,6 +695,8 @@ def spawn_restarted(relaunch=False, extra_env=None):
     if relaunch:
         env["CHECKBOX_RELAUNCHED"] = "1"
     keep = dict(profile_env(), **(extra_env or {}))
+    if os.environ.get("CHECKBOX_WINDOW_HIDDEN") == "1":     # каса-вкладка в чужому вікні лишається без свого вікна
+        keep.setdefault("CHECKBOX_WINDOW_HIDDEN", "1")
     env.update(keep)
     frozen = getattr(sys, "frozen", False)
     if os.name == "nt" and frozen:
@@ -688,17 +737,21 @@ def spawn_restarted(relaunch=False, extra_env=None):
     log.info("Каса перезапускається після оновлення")
 
 
-def spawn_profile(slug):
-    """Запустити ще одну копію каси поруч (інший профіль, свій порт); вона сама відкриє браузер."""
+def spawn_profile(slug, extra_env=None):
+    """
+    Запустити ще одну копію каси поруч (інший профіль, свій порт); вона сама відкриє браузер.
+    extra_env — напр. CHECKBOX_WINDOW_HIDDEN=1: каса без власного вікна, її покаже вкладка вікна цієї каси.
+    """
     env = _clean_env()
     for k in ("CHECKBOX_NO_BROWSER", "CHECKBOX_RESTARTED", "CHECKBOX_PORT"):
         if not (k == "CHECKBOX_NO_BROWSER" and os.environ.get("CHECKBOX_KEEP_NO_BROWSER") == "1"):   # тести
             env.pop(k, None)
-    env.update(profile_env(slug))
+    env.pop("CHECKBOX_WINDOW_HIDDEN", None)
+    env.update(profile_env(slug), **(extra_env or {}))
     frozen = getattr(sys, "frozen", False)
     if os.name == "nt" and frozen:
         try:
-            hp = _spawn_via_wmi([], dict(profile_env(slug), CHECKBOX_CLEAN_SPAWN="1"), swap=False)
+            hp = _spawn_via_wmi([], dict(profile_env(slug), CHECKBOX_CLEAN_SPAWN="1", **(extra_env or {})), swap=False)
             log.info("Запускаю касу профілю «%s» поруч: помічник PID %s", slug or "основний", hp)
             return
         except (OSError, subprocess.SubprocessError) as e:

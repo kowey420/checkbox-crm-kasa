@@ -44,7 +44,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import ast
-          for f in ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py"):
+          for f in ("checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py", "kasa_window.py"):
               ast.parse(open(f, encoding="utf-8").read(), feature_version=(3, 9))
               print("ok", f)
           PY
@@ -58,15 +58,15 @@ jobs:
         with:
           python-version: "3.11"
       - name: Залежності
-        run: pip install "pyinstaller>=6.9" certifi pystray pillow
+        run: pip install "pyinstaller>=6.9" certifi pystray pillow pywebview
       - name: Зібрати Kasa.exe (один файл — для оновлення старих кас)
         run: >
           pyinstaller --noconfirm --clean --onefile --noconsole --name Kasa --icon kasa.ico
-          --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32
+          --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import kasa_window --hidden-import webview --hidden-import pystray._win32
           --collect-data certifi --add-data "kasa.ico;." --add-data "sklad/index.html;sklad" checkbox_web.py
       - name: Зібрати папку Kasa (Kasa.exe + _internal) → Kasa-win.zip
         run: |
-          pyinstaller --noconfirm --clean --onedir --noconsole --name Kasa --icon kasa.ico --distpath dist-dir --workpath build-dir --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32 --collect-data certifi --add-data "kasa.ico;." --add-data "sklad/index.html;sklad" checkbox_web.py
+          pyinstaller --noconfirm --clean --onedir --noconsole --name Kasa --icon kasa.ico --distpath dist-dir --workpath build-dir --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import kasa_window --hidden-import webview --hidden-import pystray._win32 --collect-data certifi --add-data "kasa.ico;." --add-data "sklad/index.html;sklad" checkbox_web.py
           python -c "import os, zipfile; z = zipfile.ZipFile('dist/Kasa-win.zip', 'w', zipfile.ZIP_DEFLATED); [z.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), 'dist-dir')) for r, _, fs in os.walk('dist-dir/Kasa') for f in fs]; z.close(); print('Kasa-win.zip:', len(z.namelist()), 'files')"
       - name: Збірка папкою запускається
         shell: pwsh
@@ -78,6 +78,8 @@ jobs:
             Start-Sleep -Seconds 1
             try { $r = Invoke-RestMethod http://127.0.0.1:8017/api/ping -TimeoutSec 2; $ok = $true; $r | ConvertTo-Json -Compress } catch {}
           }
+          if ($ok) { $app = (Invoke-WebRequest http://127.0.0.1:8017/app -UseBasicParsing).StatusCode; "оболонка вікна /app: $app" }
+          Get-Content "$env:CHECKBOX_DATA_DIR\logs\kasa.log" -ErrorAction SilentlyContinue | Select-String 'вікн' | Select-Object -Last 3
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           if (-not $ok) { Get-Content "$env:CHECKBOX_DATA_DIR\logs\kasa.log" -ErrorAction SilentlyContinue; throw 'Kasa.exe (папкою) не відповів на /api/ping' }
       - uses: actions/upload-artifact@v7
@@ -105,7 +107,7 @@ jobs:
           cp sklad/index.html out/Sklad.html
           python - <<'PY'
           import zipfile
-          files = ["checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py", "kasa.ico",
+          files = ["checkbox_app.py", "checkbox_web.py", "goods_csv.py", "kasa_update.py", "kasa_cloud.py", "kasa_window.py", "kasa.ico",
                    "config.example.json", "Запустити касу.bat", "Запустити касу.command"]
           with zipfile.ZipFile("out/kasa-py.zip", "w", zipfile.ZIP_DEFLATED) as z:
               for f in files:

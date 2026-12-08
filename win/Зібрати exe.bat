@@ -19,7 +19,7 @@ if not defined PY (
     exit /b 1
 )
 
-for %%f in (checkbox_app.py checkbox_web.py goods_csv.py kasa_update.py kasa_cloud.py kasa.ico) do (
+for %%f in (checkbox_app.py checkbox_web.py goods_csv.py kasa_update.py kasa_cloud.py kasa_window.py kasa.ico) do (
     if not exist "%%f" (
         echo Не знайдено %%f — покладіть цей файл поруч із «Зібрати exe.bat».
         pause
@@ -27,8 +27,8 @@ for %%f in (checkbox_app.py checkbox_web.py goods_csv.py kasa_update.py kasa_clo
     )
 )
 
-echo [1/3] Встановлюю PyInstaller і бібліотеку для значка в треї...
-%PY% -m pip install --upgrade --quiet pyinstaller certifi pystray pillow
+echo [1/3] Встановлюю PyInstaller, бібліотеки для значка в треї й власного вікна...
+%PY% -m pip install --upgrade --quiet pyinstaller certifi pystray pillow pywebview
 if errorlevel 1 (
     echo Не вдалося встановити PyInstaller. Перевірте інтернет і спробуйте ще раз.
     pause
@@ -38,7 +38,7 @@ if errorlevel 1 (
 echo [2/3] Збираю папку Kasa (1-2 хвилини)...
 %PY% -m PyInstaller --noconfirm --clean --log-level WARN ^
     --onedir --noconsole --name Kasa --icon kasa.ico ^
-    --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import pystray._win32 --collect-data certifi ^
+    --hidden-import goods_csv --hidden-import kasa_update --hidden-import kasa_cloud --hidden-import kasa_window --hidden-import webview --hidden-import pystray._win32 --collect-data certifi ^
     --add-data "kasa.ico;." --add-data "sklad\index.html;sklad" ^
     checkbox_web.py
 if errorlevel 1 (

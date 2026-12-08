@@ -32,7 +32,15 @@ from urllib.parse import parse_qs, urlparse
 
 
 import goods_csv
-import kasa_cloud
+try:
+    import kasa_cloud
+    import kasa_window
+except ImportError as _missing:
+    # Каси .py / Каса.app до 1.8.0.2 при оновленні копіювали не всі файли — докачати модулі саме цієї версії
+    import kasa_update
+    kasa_update.heal_missing(str(_missing))
+    import kasa_cloud
+    import kasa_window
 import kasa_update
 from checkbox_app import (APP_VERSION, GITHUB_REPO, vat_first, AUTH_MODES, DATA_DIR, LOG_PATH,
                           BASE_DIR, PROFILE, GROUP_SEP, profile_dir, load_accounts, save_accounts, profile_env, password_hash, log, setup_logging, net, CONFIG_PATH, DEFAULT_CLIENT_NAME, DEFAULT_CLIENT_VERSION,
@@ -2298,6 +2306,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_ID, "data_dir": str(DATA_DIR), "profile": PROFILE})
         if u.path == "/api/accounts":
             return self._run(accounts_list, locked=False)
+        if u.path == "/app":                # оболонка власного вікна: смужка вкладок (каса, склад, інші каси)
+            return self._send(200, SHELL_PAGE.replace("__KASA_PROFILE__", json.dumps(PROFILE)).encode(),
+                              "text/html; charset=utf-8")
         if u.path == "/api/config":         # лише читає прапорці — без черги, щоб показати «Підключаюся…»
             return self._run(APP.config, locked=False)
         if u.path == "/api/cloud/status":
@@ -2433,6 +2444,8 @@ class Handler(BaseHTTPRequestHandler):
             self._run(APP.cloud_push, locked=False)
         elif path == "/api/stock/check":         # звірка з онлайн-базою — без блокування каси
             self._run(APP.stock_check, body, locked=False)
+        elif path == "/api/window/show":    # повторний запуск Kasa.exe: показати вже відкрите вікно
+            self._send(200, {"shown": kasa_window.show(body.get("tab"))})
         elif path == "/api/accounts/login":
             self._run(accounts_login, body, locked=False)
         elif path == "/api/update/install":
@@ -2477,6 +2490,18 @@ PAGE = r"""<!DOCTYPE html>
   var dark = m === 'dark' || (m === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
 })();
+// Сторінка всередині власного вікна каси (оболонка /app з вкладками): посилання на касу/склад відкриваємо
+// вкладками оболонки, а не новими вікнами (ті пішли б у браузер). Зовнішні посилання — як завжди.
+var IN_SHELL = (function () { try { return window.parent !== window && window.parent.location.pathname === '/app'; } catch (e) { return window.parent !== window; } })();
+function shellPost(msg) { try { window.parent.postMessage(msg, '*'); } catch (e) {} }
+if (IN_SHELL) document.addEventListener('click', function (e) {
+  var a = e.target && e.target.closest ? e.target.closest('a[target="_blank"]') : null;
+  if (!a || !a.href) return;
+  var u; try { u = new URL(a.href, location.href); } catch (err) { return; }
+  if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return;
+  e.preventDefault();
+  shellPost({kasa: 'open', url: u.href});
+}, true);
 </script>
 <style>
   :root {
@@ -3786,6 +3811,18 @@ function showReceipt(id, opts = {}) {
   img.src = url(id);
 }
 $('#receiptPrint') && ($('#receiptPrint').onclick = () => {
+  if (IN_SHELL) {     // у власному вікні каси нові вікна відкриваються в браузері — друкуємо через прихований iframe
+    const old = document.getElementById('printFrame'); if (old) old.remove();
+    const f = document.createElement('iframe');
+    f.id = 'printFrame'; f.style.cssText = 'position:fixed;left:-10000px;top:0;width:420px;height:700px;border:0';
+    document.body.appendChild(f);
+    const d = f.contentDocument;
+    d.open();
+    d.write(`<!DOCTYPE html><title>${esc($('#modalTitle').textContent)}</title><style>body{margin:0;text-align:center}img{max-width:100%}</style>
+      <img src="${$('#modalImg').src}" onload="window.focus();window.print()">`);
+    d.close();
+    return;
+  }
   const w = window.open('', '_blank', 'width=420,height=700');
   if (!w) return toast('Браузер заблокував вікно друку — дозвольте спливаючі вікна для каси', true);
   w.document.write(`<!DOCTYPE html><title>${esc($('#modalTitle').textContent)}</title><style>body{margin:0;text-align:center}img{max-width:100%}</style>
@@ -6691,7 +6728,7 @@ $('#termCfgSave').onclick = e => busy(e.target, async () => {
 
 // --- вихід ---
 $('#quitBtn').onclick = async () => {
-  if (!(await ask(cart.length ? 'У кошику є товари. Все одно зупинити касу?' : 'Зупинити касу? Вкладку можна буде закрити.',
+  if (!(await ask(cart.length ? 'У кошику є товари. Все одно зупинити касу?' : (IN_SHELL ? 'Зупинити касу цього акаунта?' : 'Зупинити касу? Вкладку можна буде закрити.'),
                   { title: 'Вихід', ok: 'Зупинити касу', danger: !!cart.length, icon: '⏻' }))) return;
   try { await api('/api/quit', {}); } catch (e) {}
   document.body.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100vh;flex-direction:column;gap:8px;font:16px system-ui">
@@ -6827,8 +6864,16 @@ async function acctLogin(mode, btn) {
     $('#acctPass').value = '';
     const off = r.offline ? ' (без інтернету — за збереженим паролем)' : '';
     if (r.here) { acctMsg('Це вже акаунт цієї каси' + off); await loadAcct(); renderAcct(); }
-    else if (r.url) { acctMsg(`«${r.name}» уже відкрито: ${r.url}`); window.open(r.url, '_blank'); await loadAcct(); renderAcct(); }
-    else if (r.opened) { acctMsg(`Запускаю касу «${r.name}» поруч — вона відкриється в новій вкладці` + off); setTimeout(async () => { await loadAcct(); renderAcct(); }, 4000); }
+    else if (r.url) {
+      acctMsg(`«${r.name}» уже відкрито: ${r.url}`);
+      if (IN_SHELL) shellPost({kasa: 'open', url: r.url}); else window.open(r.url, '_blank');
+      await loadAcct(); renderAcct();
+    }
+    else if (r.opened) {
+      acctMsg(`Запускаю касу «${r.name}» поруч — вона відкриється в новій вкладці` + off);
+      if (IN_SHELL) shellPost({kasa: 'await', slug: r.slug});
+      setTimeout(async () => { await loadAcct(); renderAcct(); }, 4000);
+    }
     else if (r.restart) {
       acctMsg(`Перемикаюся на «${r.name}»…` + off);
       const before = location.port, t0 = Date.now();
@@ -6943,10 +6988,12 @@ def start_tray(url):
         return None
 
     def open_kasa(icon=None, item=None):
-        webbrowser.open(url)
+        if not kasa_window.show():
+            webbrowser.open(url)
 
     def open_sklad(icon=None, item=None):
-        webbrowser.open(url.rstrip("/") + "/sklad/")
+        if not kasa_window.show("sklad"):
+            webbrowser.open(url.rstrip("/") + "/sklad/")
 
     def open_log_file(icon=None, item=None):
         if hasattr(os, "startfile") and LOG_PATH.exists():
@@ -6968,6 +7015,7 @@ def start_tray(url):
     def quit_kasa(icon, item=None):
         log.info("Вихід через значок у треї")
         icon.stop()
+        kasa_window.destroy()
         threading.Thread(target=SERVER.shutdown, daemon=True).start()
 
     menu = pystray.Menu(
@@ -7264,12 +7312,210 @@ def accounts_login(body):
     if port:                            # цей акаунт уже відкрито в іншій касі — просто перейти до неї
         return dict(res, url=f"http://127.0.0.1:{port}")
     if mode == "open":
-        kasa_update.spawn_profile(slug)
-        return dict(res, opened=True)
+        kasa_update.spawn_profile(slug, {"CHECKBOX_WINDOW_HIDDEN": "1"} if kasa_window.active() else None)
+        return dict(res, opened=True, tab=kasa_window.active())
     RESTART_ENV = dict(profile_env(slug), CHECKBOX_PORT=str(PORT))
     RESTART_AFTER_STOP = True
     threading.Timer(0.5, SERVER.shutdown).start()     # спершу відповісти сторінці
     return dict(res, restart=True)
+
+
+SHELL_PAGE = r"""<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<title>Каса Checkbox</title>
+<meta name="color-scheme" content="light dark">
+<script>
+(function () {
+  var m = 'auto'; try { m = localStorage.getItem('kasa_theme') || 'auto'; } catch (e) {}
+  var dark = m === 'dark' || (m === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+})();
+</script>
+<style>
+  :root { --bar: #1d2330; --tab: transparent; --tab-hover: #2a3242; --tab-on: #f4f5f7; --text: #b6bcc8; --text-on: #1d2330; --bg: #f4f5f7; }
+  :root[data-theme="dark"] { --bar: #0a0d11; --tab-hover: #1d222b; --tab-on: #0f1217; --text: #8e98a8; --text-on: #e4e7ec; --bg: #0f1217; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden;
+    font: 13px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #bar { display: flex; align-items: flex-end; gap: 2px; height: 36px; padding: 0 8px; background: var(--bar);
+    user-select: none; box-sizing: border-box; }
+  .tab { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 14px; border-radius: 8px 8px 0 0;
+    color: var(--text); background: var(--tab); cursor: pointer; white-space: nowrap; max-width: 280px;
+    overflow: hidden; text-overflow: ellipsis; border: 0; font: inherit; }
+  .tab:hover { background: var(--tab-hover); color: var(--text-on); }
+  :root:not([data-theme="dark"]) .tab:hover { color: #fff; }
+  .tab.on { background: var(--tab-on); color: var(--text-on); font-weight: 600; }
+  .tab .dot { width: 7px; height: 7px; border-radius: 50%; background: #16a34a; flex: none; }
+  .tab.down .dot { background: #9ca3af; }
+  #spacer { flex: 1; }
+  .tool { align-self: center; height: 26px; min-width: 30px; border: 0; border-radius: 6px; background: transparent;
+    color: var(--text); cursor: pointer; font: inherit; font-size: 15px; }
+  .tool:hover { background: var(--tab-hover); color: #fff; }
+  #views { position: absolute; top: 36px; left: 0; right: 0; bottom: 0; }
+  #views iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: var(--bg); }
+  #views iframe.on { display: block; }
+</style>
+</head>
+<body>
+<div id="bar"><div id="tabs" style="display:flex;gap:2px;align-items:flex-end;height:100%"></div><div id="spacer"></div>
+  <button class="tool" id="reload" title="Оновити вкладку (F5)">⟳</button></div>
+<div id="views"></div>
+<script>
+// Оболонка власного вікна каси: вкладки «Каса», «Склад» і каси інших акаунтів цього ПК (кожна — iframe).
+var ME = __KASA_PROFILE__;
+var tabs = {}, order = [], active = null;
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function originOf(u) { try { return new URL(u, location.href).origin; } catch (e) { return null; } }
+
+function addTab(key, title, url, kind) {
+  if (tabs[key]) return tabs[key];
+  var t = {key: key, url: url, kind: kind, miss: 0, frame: null, btn: el('button', 'tab')};
+  t.btn.appendChild(el('span', 'dot'));
+  t.label = el('span', '', title); t.btn.appendChild(t.label);
+  t.btn.onclick = function () { activate(key); };
+  t.btn.title = title;
+  tabs[key] = t; order.push(key);
+  placeTabs();
+  return t;
+}
+function placeTabs() {
+  // спершу ця каса, далі інші каси, «Склад» — останнім
+  var box = document.getElementById('tabs');
+  var keys = order.slice().sort(function (a, b) { return rank(a) - rank(b) || order.indexOf(a) - order.indexOf(b); });
+  keys.forEach(function (k) { box.appendChild(tabs[k].btn); });
+}
+function rank(k) { return k === 'self' ? 0 : k === 'sklad' ? 2 : 1; }
+function setTitle(key, title) { var t = tabs[key]; if (t && t.label.textContent !== title) { t.label.textContent = title; t.btn.title = title; } }
+function removeTab(key) {
+  var t = tabs[key]; if (!t || key === 'self' || key === 'sklad') return;
+  t.btn.remove(); if (t.frame) t.frame.remove();
+  delete tabs[key]; order.splice(order.indexOf(key), 1);
+  if (active === key) activate('self');
+}
+function activate(key) {
+  var t = tabs[key]; if (!t) return;
+  if (!t.frame) {           // iframe створюємо при першому відкритті вкладки
+    t.frame = el('iframe');
+    t.frame.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
+    t.frame.src = t.url;
+    document.getElementById('views').appendChild(t.frame);
+  }
+  order.forEach(function (k) { var x = tabs[k]; x.btn.classList.toggle('on', k === key); if (x.frame) x.frame.classList.toggle('on', k === key); });
+  active = key;
+  try { t.frame.focus(); } catch (e) {}
+}
+window.shellOpen = function (what) {
+  if (what === 'sklad') return activate('sklad');
+  var o = originOf(what); if (!o) return;
+  if (o === location.origin) {
+    var path = new URL(what, location.href).pathname;
+    return activate(path.indexOf('/sklad') === 0 ? 'sklad' : 'self');
+  }
+  var key = 'kasa:' + o;
+  if (new URL(what).pathname.indexOf('/sklad') === 0) return activate('sklad');   // склад один — у вкладці «Склад»
+  addTab(key, 'Каса', o + '/', 'kasa');
+  activate(key);
+  refresh();
+};
+
+var waiting = null;   // slug каси, яку щойно запустили «поруч»: відкрити її вкладку, щойно вона відповість
+function refresh() {
+  return fetch('/api/accounts', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (d) {
+    var seen = {};
+    (d.accounts || []).forEach(function (a) {
+      var name = a.name || a.email || (a.slug ? a.slug : 'основний');
+      if (a.here) { setTitle('self', '🧾 Каса — ' + name); return; }
+      if (!a.url) return;
+      var key = 'kasa:' + originOf(a.url);
+      seen[key] = true;
+      addTab(key, '🧾 ' + name, a.url + '/', 'kasa');
+      setTitle(key, '🧾 ' + name);
+      tabs[key].miss = 0; tabs[key].btn.classList.remove('down');
+      if (waiting && a.slug === waiting) { waiting = null; activate(key); }
+    });
+    order.slice().forEach(function (k) {
+      var t = tabs[k];
+      if (t.kind !== 'kasa' || seen[k]) return;
+      t.miss++; t.btn.classList.add('down');
+      if (t.miss >= 3 && k !== active) removeTab(k);   // каса закрилась (кілька перевірок поспіль — не перезапуск)
+    });
+  }).catch(function () {});
+}
+function awaitSlug(slug) {
+  waiting = slug;
+  [2000, 4000, 6500, 10000, 15000].forEach(function (ms) { setTimeout(function () { if (waiting === slug) refresh(); }, ms); });
+}
+
+window.addEventListener('message', function (e) {
+  var o = originOf(e.origin);
+  if (!o || new URL(o).hostname !== '127.0.0.1' && new URL(o).hostname !== 'localhost') return;
+  var d = e.data || {};
+  if (d.kasa === 'open' && d.url) window.shellOpen(d.url);
+  else if (d.kasa === 'await' && d.slug) awaitSlug(d.slug);
+});
+document.getElementById('reload').onclick = function () {
+  var t = tabs[active]; if (!t || !t.frame) return;
+  try { t.frame.contentWindow.location.reload(); } catch (e) { t.frame.src = t.frame.src; }
+};
+window.addEventListener('keydown', function (e) {
+  if (e.key === 'F5') { e.preventDefault(); document.getElementById('reload').click(); }
+});
+window.addEventListener('storage', function (e) {
+  if (e.key !== 'kasa_theme') return;
+  var m = e.newValue || 'auto';
+  var dark = m === 'dark' || (m === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+});
+
+addTab('self', '🧾 Каса', '/', 'self');
+addTab('sklad', '📦 Склад', '/sklad/', 'sklad');
+activate(location.hash === '#sklad' ? 'sklad' : 'self');
+refresh();
+setInterval(refresh, 20000);
+window.addEventListener('focus', refresh);
+</script>
+</body>
+</html>
+"""
+
+
+def _show_running_window(port):
+    """Попросити вже запущену касу показати своє вікно. False — у неї немає вікна (браузер, старіша версія)."""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/window/show", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return bool(json.loads(r.read() or b"{}").get("shown"))
+    except (OSError, ValueError):
+        return False
+
+
+def serve_in_window(url, tray):
+    """
+    Режим власного вікна: вебсервер — в окремому потоці, вікно — у головному (так вимагає pywebview).
+    Сервер зупинився («Вийти», оновлення, зміна акаунта) → закриваємо вікно; вікно закрили без трея → зупиняємо сервер.
+    """
+    def serve():
+        try:
+            SERVER.serve_forever()
+        finally:
+            kasa_window.destroy()
+
+    srv = threading.Thread(target=serve, name="server", daemon=True)
+    srv.start()
+    who = profile_label()
+    ok = kasa_window.run(url + "/app", f"Каса Checkbox{' — ' + who if who else ''}", keep_in_tray=bool(tray),
+                         hidden=os.environ.get("CHECKBOX_WINDOW_HIDDEN") == "1",
+                         on_closed=lambda: SERVER.shutdown())
+    if not ok and os.environ.get("CHECKBOX_NO_BROWSER") != "1":
+        webbrowser.open(url)
+    try:
+        while srv.is_alive():
+            srv.join(0.5)
+    except KeyboardInterrupt:
+        SERVER.shutdown()
+        srv.join()
 
 
 def notify(message):
@@ -7298,7 +7544,8 @@ def main():
     url = f"http://127.0.0.1:{PORT}"
     if SERVER is None and PORT is not None:
         print(f"Каса вже працює — відкриваю {url}")
-        webbrowser.open(url)
+        if not _show_running_window(PORT):
+            webbrowser.open(url)
         return
     if SERVER is None:
         notify(f"Не вдалося запустити касу: усі порти {PORT_RANGE.start}–{PORT_RANGE.stop - 1} "
@@ -7321,6 +7568,7 @@ def main():
     print(f"Запускаю касу… Журнал роботи: {log_path}")
 
     cfg = load_config()
+    window = kasa_window.wanted(_read_cfg(CONFIG_PATH.parent)) and kasa_window.available()
     APP = App(CheckboxAPI(cfg), LocalDB(), False,
               "Підключаюся до Checkbox…" if cfg else "Налаштування ще не заповнені")
     APP.cloud.start()                   # хмарна база: фонова відправка черги (якщо налаштована)
@@ -7341,12 +7589,15 @@ def main():
         print("  Каса є в треї (біля годинника): клік — відкрити, правий клік → «Вийти» — зупинити.")
     else:
         print("  Зупинити — кнопка «⏻ Вийти» на сторінці або Ctrl+C у цьому вікні.")
-    if os.environ.get("CHECKBOX_NO_BROWSER") != "1":
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    try:
-        SERVER.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    if window:
+        serve_in_window(url, tray)
+    else:
+        if os.environ.get("CHECKBOX_NO_BROWSER") != "1":
+            threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        try:
+            SERVER.serve_forever()
+        except KeyboardInterrupt:
+            pass
     if tray:
         try:
             tray.stop()                 # вихід кнопкою на сторінці чи Ctrl+C — прибрати й значок
