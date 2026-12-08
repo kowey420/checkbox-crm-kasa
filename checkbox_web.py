@@ -329,6 +329,7 @@ class App:
             try:
                 st["whoami"] = self.cloud.state["whoami"] = self.cloud.client.rpc("kasa_whoami")
                 st["ok"] = self.cloud.state["ok"] = True
+                self.cloud._seen_whoami(st["whoami"])
             except kasa_cloud.CloudError as e:
                 st["error"] = str(e)
         return st
@@ -2446,6 +2447,12 @@ class Handler(BaseHTTPRequestHandler):
             self._run(APP.stock_check, body, locked=False)
         elif path == "/api/window/show":    # повторний запуск Kasa.exe: показати вже відкрите вікно
             self._send(200, {"shown": kasa_window.show(body.get("tab"))})
+        elif path == "/api/accounts/go":
+            self._run(accounts_go, body, locked=False)
+        elif path == "/api/accounts/rename":
+            self._run(accounts_rename, body, locked=False)
+        elif path == "/api/accounts/delete":
+            self._run(accounts_delete, body, locked=False)
         elif path == "/api/accounts/login":
             self._run(accounts_login, body, locked=False)
         elif path == "/api/update/install":
@@ -2754,6 +2761,10 @@ if (IN_SHELL) document.addEventListener('click', function (e) {
           border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
   .acct.here { cursor: default; border-color: var(--accent, #2563eb); }
   .acct .tag { font-size: 12px; color: var(--muted); }
+  .acct .ico { background: none; border: 0; cursor: pointer; padding: 4px 6px; border-radius: 6px; color: var(--muted); font-size: 14px; }
+  .acct .ico:hover { background: var(--hover); color: var(--text); }
+  .acct .ico.del:hover { color: var(--bad); }
+  .acct input.rename { font: inherit; font-weight: 700; padding: 3px 6px; width: 100%; box-sizing: border-box; }
   .modal .card { max-width: 560px; width: 100%; max-height: 90vh; overflow: auto; }
   #toast { position: fixed; right: 20px; bottom: 20px; padding: 12px 16px; border-radius: 8px; background: var(--toast); color: #fff; opacity: 0; transform: translateY(10px); transition: .2s; max-width: 420px; pointer-events: none; }
   #toast.show { opacity: 1; transform: none; } #toast.err { background: var(--bad); }
@@ -3602,9 +3613,10 @@ if (IN_SHELL) document.addEventListener('click', function (e) {
     <button class="x" id="acctX" title="Закрити">✕</button>
   </div>
   <p class="muted" style="margin:4px 0 10px;font-size:13px">Кожен акаунт онлайн-бази — окрема каса на цьому ПК: свої налаштування, товари, черга й журнал.
-    «Змінити користувача» перезапускає цю вкладку з іншим акаунтом; «Відкрити поруч» запускає ще одну касу на іншому порту.</p>
+    «⇄ Перейти» перезапускає цю касу з іншим акаунтом; «↗ Поруч» відкриває ще одну касу.</p>
   <div id="acctList" class="acct-list"></div>
-  <div class="form" style="margin-top:12px">
+  <button class="btn sec" id="acctAdd" style="margin-top:10px;width:100%">＋ Додати користувача</button>
+  <div class="form" id="acctForm" style="margin-top:12px;display:none">
     <label>Пошта<input type="email" id="acctEmail" autocomplete="username" spellcheck="false" placeholder="kasa@приклад.ua"></label>
     <label>Пароль<input type="password" id="acctPass" autocomplete="current-password"></label>
     <div id="acctCloudBox" style="display:none">
@@ -3616,9 +3628,9 @@ if (IN_SHELL) document.addEventListener('click', function (e) {
       вкажіть у «⚙ Налаштуваннях» після входу (вони відкриються самі).</p>
   </div>
   <div class="status" id="acctStatus" style="display:none;margin-top:10px"></div>
-  <div class="pay" style="margin-top:14px">
-    <button class="btn sec" id="acctOpen">↗ Відкрити поруч</button>
-    <button class="btn" id="acctSwitch">⇄ Змінити користувача</button>
+  <div class="pay" id="acctFormBtns" style="margin-top:14px;display:none">
+    <button class="btn sec" id="acctOpen">↗ Увійти поруч</button>
+    <button class="btn" id="acctSwitch">⇄ Увійти в цій касі</button>
   </div>
 </div></div>
 <div class="modal" id="askModal" role="dialog" aria-modal="true"><div class="card">
@@ -6823,34 +6835,87 @@ async function loadAcct() {
   try {
     acctData = await api('/api/accounts');
     const me = acctData.accounts.find(a => a.here) || {};
-    $('#acctName').textContent = me.name || me.email || 'Акаунт';
+    $('#acctName').textContent = me.alias || me.name || me.email || 'Акаунт';
     $('#acctBtn').title = [me.email, me.role, me.warehouse].filter(Boolean).join(' · ') || 'Акаунти каси';
   } catch (e) {}
   return acctData;
 }
+function acctTitle(a) { return a.alias || a.name || a.email || 'Основна каса (без акаунта)'; }
 function renderAcct() {
   const d = acctData || {accounts: []};
   const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
-  $('#acctList').innerHTML = d.accounts.map(a => `<div class="acct${a.here ? ' here' : ''}" data-email="${esc(a.email)}">
-      <div><b>${esc(a.name || a.email || 'Основна каса (без акаунта)')}</b>
-        <div class="muted" style="font-size:12px">${esc([a.email, a.role, a.warehouse].filter(Boolean).join(' · '))}</div></div>
-      <div class="row" style="gap:6px">${a.here ? '<span class="tag">ця вкладка</span>' : a.url ? `<a class="btn sec small" href="${esc(a.url)}" target="_blank">відкрита · ${esc(a.url.split(':').pop())}</a>` : ''}</div>
-    </div>`).join('') || '<p class="muted">Ще немає акаунтів.</p>';
-  $('#acctList').querySelectorAll('.acct:not(.here)').forEach(el => el.onclick = e => {
-    if (e.target.closest('a')) return;
-    if (el.dataset.email) { $('#acctEmail').value = el.dataset.email; $('#acctPass').value = ''; $('#acctPass').focus(); }
+  $('#acctList').innerHTML = d.accounts.map(a => {
+    const sub = [a.alias && a.name && a.name !== a.alias ? a.name : '', a.email, a.role, a.warehouse].filter(Boolean).join(' · ');
+    let acts = '';
+    if (a.here) acts = '<span class="tag">ця каса</span>';
+    else if (a.url) acts = `<a class="btn sec small" href="${esc(a.url)}" target="_blank">відкрита · ${esc(a.url.split(':').pop())}</a>`;
+    else acts = `<button class="btn sec small" data-go="open" title="Відкрити ще одну касу з цим акаунтом">↗ Поруч</button>
+                 <button class="btn small" data-go="switch" title="Перезапустити цю касу з цим акаунтом">⇄ Перейти</button>`;
+    acts += `<button class="ico" data-act="rename" title="Власна назва на цьому ПК">✏</button>`;
+    if (!a.here && !a.url && a.slug) acts += `<button class="ico del" data-act="delete" title="Прибрати профіль з цього ПК">🗑</button>`;
+    return `<div class="acct${a.here ? ' here' : ''}" data-slug="${esc(a.slug)}">
+      <div style="min-width:0;flex:1"><b class="ttl">${esc(acctTitle(a))}</b>
+        <div class="muted" style="font-size:12px">${esc(sub)}</div></div>
+      <div class="row" style="gap:6px;flex:none">${acts}</div>
+    </div>`;
+  }).join('') || '<p class="muted">Ще немає акаунтів.</p>';
+  $('#acctList').querySelectorAll('.acct').forEach(el => {
+    const a = d.accounts.find(x => x.slug === el.dataset.slug); if (!a) return;
+    el.querySelectorAll('[data-go]').forEach(b => b.onclick = () => acctGo(a, b.dataset.go, b));
+    const ren = el.querySelector('[data-act="rename"]'); if (ren) ren.onclick = () => acctRename(el, a);
+    const del = el.querySelector('[data-act="delete"]'); if (del) del.onclick = () => acctDelete(a);
   });
   $('#acctCloudBox').style.display = d.cloud && d.cloud.url && d.cloud.key ? 'none' : '';
+  if (!d.accounts.some(a => a.email)) acctShowForm(true);
+}
+function acctShowForm(on) {
+  $('#acctForm').style.display = on ? '' : 'none';
+  $('#acctFormBtns').style.display = on ? '' : 'none';
+  $('#acctAdd').style.display = on ? 'none' : '';
+  if (on) setTimeout(() => $('#acctEmail').focus(), 30);
+}
+$('#acctAdd').onclick = () => { acctMsg(''); $('#acctEmail').value = ''; $('#acctPass').value = ''; acctShowForm(true); };
+function acctRename(el, a) {
+  const ttl = el.querySelector('.ttl'); if (!ttl || ttl.querySelector('input')) return;
+  const inp = document.createElement('input');
+  inp.className = 'rename'; inp.value = a.alias || ''; inp.maxLength = 60;
+  inp.placeholder = a.name || a.email || 'Назва';
+  ttl.textContent = ''; ttl.appendChild(inp); inp.focus(); inp.select();
+  let done = false;
+  const save = async (ok) => {
+    if (done) return; done = true;
+    if (ok && inp.value.trim() !== (a.alias || '')) {
+      try { await api('/api/accounts/rename', {slug: a.slug, alias: inp.value.trim()}); acctMsg(inp.value.trim() ? 'Назву збережено' : 'Повернуто назву з онлайн-бази'); }
+      catch (e) { acctMsg(e.message, true); }
+    }
+    await loadAcct(); renderAcct();
+    if (IN_SHELL) shellPost({kasa: 'refresh'});
+  };
+  inp.onkeydown = e => { if (e.key === 'Enter') save(true); else if (e.key === 'Escape') { e.stopPropagation(); save(false); } };
+  inp.onblur = () => save(true);
+}
+async function acctDelete(a) {
+  if (!(await ask(`Прибрати «${acctTitle(a)}» з цього ПК? Налаштування, база й журнал цього профілю перейдуть у папку deleted ` +
+                  `у даних каси (їх можна повернути вручну). Акаунт в онлайн-базі лишиться — увійти в нього можна знову.`,
+                  {title: 'Прибрати профіль', ok: 'Прибрати', danger: true, icon: '🗑'}))) return;
+  try { await api('/api/accounts/delete', {slug: a.slug}); acctMsg(`«${acctTitle(a)}» прибрано з цього ПК`); }
+  catch (e) { acctMsg(e.message, true); }
+  await loadAcct(); renderAcct();
+}
+async function acctGo(a, mode, btn) {
+  btn.disabled = true; acctMsg(mode === 'open' ? 'Запускаю…' : 'Перемикаюся…');
+  try { acctResult(await api('/api/accounts/go', {slug: a.slug, mode})); }
+  catch (e) { acctMsg(e.message, true); }
+  finally { btn.disabled = false; }
 }
 function acctMsg(text, bad) {
   const st = $('#acctStatus');
   st.style.display = text ? '' : 'none'; st.className = 'status ' + (bad ? 'bad' : 'ok'); st.textContent = text || '';
 }
 $('#acctBtn').onclick = async () => {
-  acctMsg(''); $('#acctPass').value = '';
+  acctMsg(''); $('#acctPass').value = ''; acctShowForm(false);
   renderAcct(); $('#acctModal').classList.add('show');
   await loadAcct(); renderAcct();
-  setTimeout(() => $('#acctEmail').focus(), 30);
 };
 $('#acctX').onclick = () => $('#acctModal').classList.remove('show');
 $('#acctModal').addEventListener('click', e => { if (e.target.id === 'acctModal') $('#acctModal').classList.remove('show'); });
@@ -6862,6 +6927,12 @@ async function acctLogin(mode, btn) {
   try {
     const r = await api('/api/accounts/login', body);
     $('#acctPass').value = '';
+    await acctResult(r);
+  } catch (e) { acctMsg(e.message, true); }
+  finally { btn.disabled = false; }
+}
+async function acctResult(r) {
+  {
     const off = r.offline ? ' (без інтернету — за збереженим паролем)' : '';
     if (r.here) { acctMsg('Це вже акаунт цієї каси' + off); await loadAcct(); renderAcct(); }
     else if (r.url) {
@@ -6887,8 +6958,7 @@ async function acctLogin(mode, btn) {
         await new Promise(res => setTimeout(res, 700));
       }
     }
-  } catch (e) { acctMsg(e.message, true); }
-  finally { btn.disabled = false; }
+  }
 }
 $('#acctSwitch').onclick = e => acctLogin('switch', e.currentTarget);
 $('#acctOpen').onclick = e => acctLogin('open', e.currentTarget);
@@ -7172,9 +7242,116 @@ def _profiles():
     return out
 
 
+def _known_profile(slug):
+    slug = str(slug or "")
+    if slug not in _profiles():
+        raise UserError("Такого акаунта на цьому ПК немає — оновіть список")
+    return slug
+
+
+def accounts_go(body):
+    """
+    Перейти до акаунта, у який на цьому ПК уже входили (без пароля: його пошта й пароль онлайн-бази збережені
+    в config.json профілю, як і досі). mode: switch / open.
+    """
+    slug = _known_profile(body.get("slug"))
+    mode = body.get("mode") or "switch"
+    if mode not in ("switch", "open"):
+        raise UserError("Невідома дія")
+    reg = load_accounts()
+    a = reg["accounts"].get(slug) or {}
+    if mode == "switch" and slug != PROFILE:
+        reg["current"] = slug
+        save_accounts(reg)
+    log.info("Перехід до акаунта %s (%s)", slug or "основний", "поруч" if mode == "open" else "ця каса")
+    res = {"slug": slug, "name": a.get("alias") or a.get("name") or a.get("email") or _profiles().get(slug) or "основна каса"}
+    return _go_profile(slug, mode, res)
+
+
+def accounts_rename(body):
+    """Власна назва акаунта на цьому ПК (лише для відображення; назва в онлайн-базі не змінюється). Порожня — прибрати."""
+    slug = _known_profile(body.get("slug"))
+    alias = re.sub(r"\s+", " ", str(body.get("alias") or "")).strip()[:60]
+    reg = load_accounts()
+    a = reg["accounts"].setdefault(slug, {})
+    if alias:
+        a["alias"] = alias
+    else:
+        a.pop("alias", None)
+    save_accounts(reg)
+    log.info("Назва акаунта %s: %s", slug or "основний", alias or "(з онлайн-бази)")
+    return {"ok": True}
+
+
+def _outbox_count(folder):
+    import sqlite3
+    db = folder / "checkbox.db"
+    if not db.exists():
+        return 0
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+    try:
+        return con.execute("SELECT COUNT(*) FROM cloud_outbox").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+    finally:
+        con.close()
+
+
+def accounts_delete(body):
+    """
+    Прибрати профіль з цього ПК. Не видаляємо назавжди: папка профілю переїжджає в <дані каси>/deleted/ (налаштування,
+    база, журнал лишаються там). Акаунт в онлайн-базі не чіпаємо. Не можна: основна папка, ця каса, запущена каса,
+    профіль з невідправленими в онлайн-базу документами.
+    """
+    import shutil
+    slug = _known_profile(body.get("slug"))
+    if not slug:
+        raise UserError("Основну касу (папку даних каси) прибрати не можна")
+    if slug == PROFILE:
+        raise UserError("Це акаунт цієї каси — спершу перейдіть на інший")
+    if slug in _running_profiles():
+        raise UserError("Каса цього акаунта зараз запущена — спершу закрийте її («Вийти»)")
+    folder = profile_dir(slug)
+    left = _outbox_count(folder)
+    if left:
+        raise UserError(f"У черзі цього акаунта {left} записів, ще не відправлених в онлайн-базу. "
+                        "Відкрийте його касу й натисніть «⟳ Синхронізувати», тоді прибирайте")
+    dest = BASE_DIR / "deleted" / f"{slug}-{datetime.now():%Y%m%d-%H%M%S}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(folder), str(dest))
+    except OSError as e:
+        raise UserError(f"Не вдалося перенести папку профілю (можливо, файли відкриті іншою програмою): {e}")
+    reg = load_accounts()
+    reg["accounts"].pop(slug, None)
+    if reg.get("current") == slug:
+        reg["current"] = ""
+    save_accounts(reg)
+    log.info("Профіль %s прибрано з ПК; папка — %s", slug, dest)
+    return {"ok": True, "moved_to": str(dest)}
+
+
+def remember_whoami(who):
+    """
+    Назву, роль і точку з kasa_whoami — у реєстр акаунтів (accounts.json): «Акаунти каси», вкладки й заголовок вікна.
+    Без цього акаунт, підключений у налаштуваннях (а не через «Вхід у касі»), показувався лише поштою.
+    """
+    email = APP.api.cfg.get("cloud_email") or ""
+    reg = load_accounts()
+    e = reg["accounts"].get(PROFILE) or {}
+    new = {"email": email or e.get("email") or "", "name": who.get("name") or e.get("name") or email,
+           "role": who.get("role") or "", "warehouse": (who.get("warehouse") or {}).get("name") or ""}
+    if all(e.get(k) == v for k, v in new.items()):
+        return
+    e.update(new)
+    reg["accounts"][PROFILE] = e
+    save_accounts(reg)
+    log.info("Акаунт %s: %s (%s, точка %s)", new["email"], new["name"], new["role"] or "—", new["warehouse"] or "—")
+
+
 def profile_label():
     a = load_accounts()["accounts"].get(PROFILE) or {}
-    return a.get("name") or (APP.api.cfg.get("cloud_email") if APP else "") or ""
+    return a.get("alias") or a.get("name") or (APP.api.cfg.get("cloud_email") if APP else "") or ""
 
 
 def _running_profiles():
@@ -7204,7 +7381,8 @@ def accounts_list():
         if not email and not a and slug:
             continue
         port = running.get(slug)
-        items.append({"slug": slug, "email": email, "name": a.get("name") or "", "role": a.get("role") or "",
+        items.append({"slug": slug, "email": email, "name": a.get("name") or "", "alias": a.get("alias") or "",
+                      "role": a.get("role") or "",
                       "warehouse": a.get("warehouse") or "", "last_login": a.get("last_login"),
                       "here": slug == PROFILE, "url": f"http://127.0.0.1:{port}" if port else None})
     cfg = APP.api.cfg
@@ -7304,8 +7482,13 @@ def accounts_login(body):
     save_accounts(reg)
     log.info("Вхід в акаунт %s (профіль %s%s%s)", email, slug or "основний", ", без інтернету" if offline else "",
              ", новий" if new else "")
-    res = {"slug": slug, "name": entry.get("name") or email, "offline": offline, "new": new}
+    res = {"slug": slug, "name": entry.get("alias") or entry.get("name") or email, "offline": offline, "new": new}
+    return _go_profile(slug, mode, res)
 
+
+def _go_profile(slug, mode, res):
+    """Перейти до профілю: switch — ця каса перезапуститься з ним, open — ще одна каса поруч; уже відкритий — його адреса."""
+    global RESTART_AFTER_STOP, RESTART_ENV
     if slug == PROFILE:
         return dict(res, here=True)
     port = _running_profiles().get(slug)
@@ -7424,7 +7607,7 @@ function refresh() {
   return fetch('/api/accounts', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (d) {
     var seen = {};
     (d.accounts || []).forEach(function (a) {
-      var name = a.name || a.email || (a.slug ? a.slug : 'основний');
+      var name = a.alias || a.name || a.email || (a.slug ? a.slug : 'основний');
       if (a.here) { setTitle('self', '🧾 Каса — ' + name); return; }
       if (!a.url) return;
       var key = 'kasa:' + originOf(a.url);
@@ -7453,6 +7636,7 @@ window.addEventListener('message', function (e) {
   var d = e.data || {};
   if (d.kasa === 'open' && d.url) window.shellOpen(d.url);
   else if (d.kasa === 'await' && d.slug) awaitSlug(d.slug);
+  else if (d.kasa === 'refresh') refresh();
 });
 document.getElementById('reload').onclick = function () {
   var t = tabs[active]; if (!t || !t.frame) return;
@@ -7571,6 +7755,7 @@ def main():
     window = kasa_window.wanted(_read_cfg(CONFIG_PATH.parent)) and kasa_window.available()
     APP = App(CheckboxAPI(cfg), LocalDB(), False,
               "Підключаюся до Checkbox…" if cfg else "Налаштування ще не заповнені")
+    APP.cloud.on_whoami = remember_whoami
     APP.cloud.start()                   # хмарна база: фонова відправка черги (якщо налаштована)
     try:
         APP.purge_old()                 # прибрати чеки, старші за тиждень

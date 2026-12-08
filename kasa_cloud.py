@@ -178,8 +178,16 @@ class CloudSync:
         self._wake = threading.Event()
         self._stop = False
         self.state = {"ok": None, "error": None, "last_push": None, "whoami": None, "pushing": False}
+        self.on_whoami = None             # каса запам'ятовує назву / роль / точку акаунта (реєстр акаунтів)
         self.thread = None
         self.sent_count = 0               # скільки записів черги прийняла хмара (для підсумку синхронізації)
+
+    def _seen_whoami(self, who):
+        if self.on_whoami and who:
+            try:
+                self.on_whoami(who)
+            except Exception:  # noqa — лише для відображення, не повинно заважати синхронізації
+                log.exception("Не вдалося запам'ятати дані акаунта")
 
     # ---- налаштування ----
     def _client(self):
@@ -236,6 +244,7 @@ class CloudSync:
         c.token = None
         who = c.rpc("kasa_whoami")
         self.state.update(whoami=who, ok=True, error=None)
+        self._seen_whoami(who)
         wh = (who.get("warehouse") or {}).get("id")
         prev = self.db.meta("cloud_initial_wh")
         if wh and prev and prev != wh:
@@ -274,6 +283,7 @@ class CloudSync:
         """
         who = self._client().rpc("kasa_whoami")
         self.state.update(whoami=who, ok=True, error=None)
+        self._seen_whoami(who)
         w = who.get("warehouse") or {}
         if not w.get("id"):
             raise CloudError("Касі не призначено точку — оберіть її в клієнті складу («Склади й каси»)", fatal=True)
