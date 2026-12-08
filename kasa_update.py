@@ -511,6 +511,11 @@ def install(target="stable"):
     return info["latest"]
 
 
+def run_dir():
+    """Папка, з якої запущено касу: для зібраної — папка Kasa.exe (APP_DIR там — _internal або тимчасова _MEI…)."""
+    return Path(sys.executable).parent if getattr(sys, "frozen", False) else APP_DIR
+
+
 def restart_command():
     if getattr(sys, "frozen", False):
         return [sys.executable]
@@ -569,7 +574,7 @@ if ('@PIDS@') { Wait-Process -Id @PIDS@ -Timeout 120 -ErrorAction SilentlyContin
 L 'стара копія завершилась'
 Start-Sleep -Milliseconds 500
 $exe = @EXE@; $new = @NEW@; $old = @OLD@
-$int = Join-Path @DIR@ '_internal'; $stage = @STAGE@
+$int = Join-Path (Split-Path -Parent $exe) '_internal'; $stage = @STAGE@
 if (@DIRSWAP@ -and (Test-Path -LiteralPath (Join-Path $stage '_internal')) -and (Test-Path -LiteralPath (Join-Path $stage 'Kasa.exe'))) {
   $ok = $false
   for ($i = 1; $i -le 40 -and -not $ok; $i++) {
@@ -616,11 +621,11 @@ catch { L ('не вдалося запустити касу: ' + $_.Exception.Me
     for k, v in (("@LOG@", _ps_quote(hlog)), ("@PIDS@", ",".join(map(str, pids))), ("@EXE@", _ps_quote(exe)),
                  ("@NEW@", _ps_quote(new)), ("@OLD@", _ps_quote(old)),
                  ("@SWAP@", "$true" if mode == "exe" else "$false"), ("@DIRSWAP@", "$true" if mode == "dir" else "$false"),
-                 ("@STAGE@", _ps_quote(_stage_dir())), ("@DIR@", _ps_quote(APP_DIR))):
+                 ("@STAGE@", _ps_quote(_stage_dir())), ("@DIR@", _ps_quote(run_dir()))):
         inner = inner.replace(k, v)
     cmd = f'"{_powershell()}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {_ps_encoded(inner)}'
     outer = ("$si = ([wmiclass]'root\\cimv2:Win32_ProcessStartup').CreateInstance(); $si.ShowWindow = 0; "
-             f"$r = ([wmiclass]'root\\cimv2:Win32_Process').Create({_ps_quote(cmd)}, {_ps_quote(APP_DIR)}, $si); "
+             f"$r = ([wmiclass]'root\\cimv2:Win32_Process').Create({_ps_quote(cmd)}, {_ps_quote(run_dir())}, $si); "
              "Write-Output ('wmi:' + $r.ReturnValue + ':' + $r.ProcessId)")
     r = subprocess.run([_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-EncodedCommand", _ps_encoded(outer)],
@@ -672,7 +677,7 @@ def spawn_restarted(relaunch=False, extra_env=None):
         _swap_now()
     except OSError as e:
         log.error("Не вдалося замінити Kasa.exe новою версією: %s", e)
-    kw = {"env": env, "cwd": str(APP_DIR), "close_fds": True}
+    kw = {"env": env, "cwd": str(run_dir()), "close_fds": True}
     if os.name == "nt":
         flags = 0x00000200                                  # CREATE_NEW_PROCESS_GROUP
         flags |= 0x00000008 if frozen else 0x00000010       # DETACHED / NEW_CONSOLE
@@ -698,7 +703,7 @@ def spawn_profile(slug):
             return
         except (OSError, subprocess.SubprocessError) as e:
             log.warning("Запуск через WMI не вдався (%s) — запускаю напряму", e)
-    kw = {"env": env, "cwd": str(APP_DIR), "close_fds": True}
+    kw = {"env": env, "cwd": str(run_dir()), "close_fds": True}
     if os.name == "nt":
         kw["creationflags"] = 0x00000200 | (0x00000008 if frozen else 0x00000010)
     else:
